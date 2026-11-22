@@ -252,6 +252,48 @@ def main():
                 w, h = x2 - x1, y2 - y1
                 mot_lines.append(f"{frame_idx},{tid},{x1:.2f},{y1:.2f},{w:.2f},{h:.2f},{conf:.4f},-1,-1,-1\n")
 
+
+        # --- STEP B: DETECTION ACCURACY & CONFUSION MATRIX (mAP, Precision, Recall) ---
+    if args.data_yaml:
+        # Explicitly close the first VDevice's ExitStack to release /dev/hailo0
+        try:
+            model.predictor.model.backend.stack.close()
+        except Exception:
+            pass
+        import gc
+        del model
+        gc.collect()
+
+        print(f"\n[INFO] Running NPU Accuracy & Confusion Matrix Validation against: {args.data_yaml}")
+        val_model = YOLO(model_dir, task="detect")
+        metrics = val_model.val(
+            data=args.data_yaml,
+            imgsz=args.imgsz,
+            conf=args.conf,
+            batch=1,
+            plots=True,
+            project=str(out_dir),
+            name="val_plots",
+            exist_ok=True,
+        )
+
+        summary["all_classes_mAP50"] = round(float(metrics.box.map50), 4)
+        summary["all_classes_mAP50_95"] = round(float(metrics.box.map), 4)
+        summary["all_classes_precision"] = round(float(metrics.box.mp), 4)
+        summary["all_classes_recall"] = round(float(metrics.box.mr), 4)
+
+        if args.drone_class_id < len(metrics.box.ap50):
+            summary["drone_mAP50"] = round(float(metrics.box.ap50[args.drone_class_id]), 4)
+            summary["drone_mAP50_95"] = round(float(metrics.box.ap[args.drone_class_id]), 4)
+            summary["drone_precision"] = round(float(metrics.box.p[args.drone_class_id]), 4)
+            summary["drone_recall"] = round(float(metrics.box.r[args.drone_class_id]), 4)
+
+        summary["confusion_matrix_png"] = str(out_dir / "val_plots" / "confusion_matrix.png")
+        summary["confusion_matrix_norm_png"] = str(out_dir / "val_plots" / "confusion_matrix_normalized.png")
+        summary["confusion_matrix_raw"] = metrics.confusion_matrix.matrix.tolist()
+
+
+
         if args.stream:
             annotated = r.plot()
             fps_now = 1000.0 / max(e2e_ms, 1e-3)

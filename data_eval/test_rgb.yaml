@@ -1,0 +1,11 @@
+train: /home/group6/Documents/group_6_RGBIR_2026/EMBML_RGBIR/data_eval/test_rgb.txt
+val: /home/group6/Documents/group_6_RGBIR_2026/EMBML_RGBIR/data_eval/test_rgb.txt
+test: /home/group6/Documents/group_6_RGBIR_2026/EMBML_RGBIR/data_eval/test_rgb.txt
+names:
+  0: ship
+  1: car
+  2: cyclist
+  3: pedestrian
+  4: bus
+  5: drone
+  6: plane
