@@ -26,6 +26,15 @@ Columns:
   x1 y1 x2 y2  the box in pixels, size_px = sqrt(width x height)
   ir_contrast, ir_clutter     IR rows: the brightest pixel in the box minus the mean of a ring around it, and the standard
                               deviation of the ring. The ring is the box grown by its longer side on every side
+  ir_cnr                      IR rows: contrast to clutter ratio. (brightest pixel of the 3 x 3 blurred picture in the box minus the
+                              mean of the ring) / max(1, std of the ring after a plane is fitted and removed). The ring here has a
+                              2 px gap to the box (the drone's blur must not count as background). Best single predictor of
+                              a hit in the cv1 runs (AUC 0.61 pooled, 0.77 inside a session; plain ir_contrast 0.52 / 0.72)
+  label_peak_offset           IR rows: distance in px from the label centre to the brightest pixel of the 3 x 3 blurred picture
+                              in a window of the label centre +- max(longer side, 4) px. A label quality flag: large (> 4 px)
+                              means the label is not on a bright blob (S005: 91% of boxes). It can also mean the drone is
+                              too weak in IR, so look at the pictures before calling it a wrong label
+                              The IR level of the whole frame is not here: it belongs to the frame (metadata/frames.csv, tools/make_frames.py)
   rgb_contrast                RGB rows: the largest absolute difference between a pixel in the box and the ring mean
                               (grey picture). Anti-UAV RGB is the warped picture, so rows near the edge of the RGB view
                               can have black pixels in the ring
@@ -47,12 +56,13 @@ from common import data_dir
 from convert_rgbt import yolo_line
 
 ROOT = Path(__file__).resolve().parents[1]
-META = ROOT / "Metadata"
+META = ROOT / "metadata" if (ROOT / "metadata").exists() else ROOT / "Metadata"  # the folder was renamed
 DRONE, W, H = 5, 640, 512
 MOD = {"00": "rgb", "01": "ir"}
 
 HEADER = ["box_id", "dataset", "clip", "frame", "modality", "track_id", "x1", "y1", "x2", "y2", "size_px",
-          "ir_contrast", "ir_clutter", "rgb_contrast", "review"]
+          "ir_contrast", "ir_clutter", "rgb_contrast", "review",
+          "ir_cnr", "label_peak_offset"]
 
 
 def regions(gray, box):
@@ -79,6 +89,36 @@ def measure(gray, box, modality):
     if modality == "ir":
         return round(float(inner.max() - ring.mean()), 2), round(float(ring.std()), 2), "NA"
     return "NA", "NA", round(float(np.abs(inner - ring.mean()).max()), 2)
+
+
+def ir_extra(gray, box):
+    """(ir_cnr, label_peak_offset) for one IR box, "NA" if the box has no ring. See the module docstring."""
+    x0, y0, x1, y1 = box
+    m = max(x1 - x0, y1 - y0)
+    blur = cv2.blur(gray.astype(np.float32), (3, 3))
+    inner = regions(blur, box)
+    if inner is None:
+        return "NA", "NA"
+    g, h, w = 2, *gray.shape
+    X0, Y0 = max(0, int(x0 - m - g)), max(0, int(y0 - m - g))
+    X1, Y1 = min(w, int(np.ceil(x1 + m + g))), min(h, int(np.ceil(y1 + m + g)))
+    patch = gray[Y0:Y1, X0:X1].astype(float)
+    mask = np.ones(patch.shape, bool)
+    mask[max(0, int(y0 - g) - Y0):int(np.ceil(y1 + g)) - Y0, max(0, int(x0 - g) - X0):int(np.ceil(x1 + g)) - X0] = False
+    ys, xs = np.nonzero(mask)
+    v = patch[mask]
+    if len(v) < 8:
+        cnr = "NA"
+    else:
+        A = np.c_[np.ones(len(v)), xs - xs.mean(), ys - ys.mean()]
+        coef = np.linalg.lstsq(A, v, rcond=None)[0]
+        cnr = round(float((inner[0].max() - v.mean()) / max(1.0, (v - A @ coef).std())), 3)
+    cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+    r = int(max(m, 4))
+    px0, py0 = max(0, int(cx) - r), max(0, int(cy) - r)
+    win = blur[py0:int(cy) + r + 1, px0:int(cx) + r + 1]
+    j = np.unravel_index(np.argmax(win), win.shape)
+    return cnr, round(float(np.hypot(px0 + j[1] - cx, py0 + j[0] - cy)), 2)
 
 
 def track_ids(raw):
@@ -164,7 +204,10 @@ def main():
             raise SystemExit("problems in fixes.csv:\n  " + "\n  ".join(problems))
 
     with open(META / "clips.csv", newline="") as f:
-        clips = [r for r in csv.DictReader(f) if int(r["drone_boxes_ir"]) + int(r["drone_boxes_rgb"]) > 0]
+        # RGBT-Tiny clips only: the Anti-UAV rows are made by tools/antiuav_add_metadata.py (its v5 layout is not
+        # the one this script reads) and are carried over from the existing boxes_drone.csv below
+        clips = [r for r in csv.DictReader(f)
+                 if r["dataset"] == "rgbt" and int(r["drone_boxes_ir"]) + int(r["drone_boxes_rgb"]) > 0]
     print("replaying the RGBT-Tiny label conversion for the track IDs ...", flush=True)
     tracks = track_ids(tiny / "raw")
 
@@ -197,20 +240,34 @@ def main():
                     if entry is not None:
                         track = entry[0]
                 ir_c, ir_cl, rgb_c = measure(cache[1], box, name)
+                if name == "ir":
+                    cnr, peak = ir_extra(cache[1], box)
+                    extra = [cnr, peak]
+                else:
+                    extra = ["NA"] * 2
                 out.append([f"{ds}/{clip}/{frame}/{name}/{n}", ds, clip, frame, name, track,
-                            *(round(v, 2) for v in box), round((w * W * h * H) ** 0.5, 2), ir_c, ir_cl, rgb_c, review])
+                            *(round(v, 2) for v in box), round((w * W * h * H) ** 0.5, 2), ir_c, ir_cl, rgb_c, review, *extra])
 
+    old = META / "boxes_drone.csv"
+    kept = []  # Anti-UAV rows of the file that is there now; the columns this script added are NA for them
+    if old.exists():
+        with open(old, newline="") as f:
+            kept = [[r.get(h, "NA") or "NA" for h in HEADER] for r in csv.DictReader(f) if r["dataset"] != "rgbt"]
+    out += kept
     with open(META / "boxes_drone.csv", "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(HEADER)
         w.writerows(out)
-    info["built"]["boxes_drone.csv"] = {"script": "tools/make_boxes_drone.py", "labels": a.labels,
+    script = "tools/make_boxes_drone.py (rgbt, labels %s)" % a.labels
+    if kept:
+        script += " + tools/antiuav_add_metadata.py (auav, IR rows only; the new columns ir_cnr ... are NA for them)"
+    info["built"]["boxes_drone.csv"] = {"script": script, "labels": a.labels,
                                         "date": datetime.date.today().isoformat(), "rows": len(out)}
     with open(info_path, "w") as f:
         f.write("# Which label version the label-dependent tables in this folder were built from. Written by\n"
                 "# tools/make_metadata.py (it clears the entry of boxes_drone.csv) and tools/make_boxes_drone.py.\n")
         yaml.safe_dump(info, f, sort_keys=False)
-    for ds in ("rgbt", "auav"):
+    for ds in sorted({r[1] for r in out}):
         for name in ("ir", "rgb"):
             print(f"{ds} {name}: {sum(1 for r in out if r[1] == ds and r[4] == name)} drone boxes")
     print(f"Metadata/boxes_drone.csv: {len(out)} rows")

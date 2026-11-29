@@ -10,6 +10,9 @@ Ultralytics dataset. What it does:
   1. check that the data channels (`channels:` in the yaml, default 3) match the model input
   2. refuse a run name that already exists, so a result is never overwritten
   3. train with Ultralytics; every key=value after the options goes to it unchanged
+  3b. --aug-channels adds brightness and contrast augmentation of RGB and IR (tools/augment_4ch.py)
+  3c. --aug-rgb-drop blanks the RGB channels of 30% of the training pictures (tools/augment_4ch.py); not with 3b
+  3d. --aug-rgb-shift moves the RGB channels of 80% of the training pictures by up to 6 px (tools/augment_4ch.py); not with 3b or 3c
   4. if a split_info.yaml sits next to the data yaml, copy it into the run folder, and write
      run_info.yaml (command, settings, code commit, host, Slurm job)
 
@@ -29,7 +32,7 @@ import yaml
 
 
 def value(text):
-    """'30' -> 30, '0.5' -> 0.5, 'True' -> True, 'None' -> None, anything else stays a string."""
+    """'30' -> 30, '0.5' -> 0.5, 'True' -> True, 'None' -> None, '[1,2,3]' -> [1, 2, 3], anything else stays a string."""
     low = text.lower()
     if low in ("true", "false"):
         return low == "true"
@@ -39,6 +42,13 @@ def value(text):
         try:
             return kind(text)
         except ValueError:
+            pass
+    if text.startswith("[") and text.endswith("]"):  # a list such as freeze=[1,2,3]: Ultralytics only freezes real lists
+        import ast
+
+        try:
+            return ast.literal_eval(text)
+        except (ValueError, SyntaxError):
             pass
     return text
 
@@ -76,7 +86,8 @@ def model_channels(model_path):
 def run_record(args, overrides):
     return "\n".join([
         f"name: {args.name}", f"data_yaml: {args.data_yaml}", f"model: {args.model}",
-        "settings: " + (str(overrides) if overrides else "{}"),
+        "settings: " + (str({k: v for k, v in overrides.items() if k != "trainer"}) if overrides else "{}"),
+        f"aug_channels: {args.aug_channels}", f"aug_rgb_drop: {args.aug_rgb_drop}", f"aug_rgb_shift: {args.aug_rgb_shift}", f"aug_combo: {args.aug_combo}", f"midfusion: {args.midfusion}",
         f"command: {' '.join(sys.argv)}", f"code_commit: {git('rev-parse', 'HEAD')}",
         f"host: {platform.node()}", f"slurm_job: {os.environ.get('SLURM_JOB_ID', 'none')}",
         f"started: {datetime.datetime.now().isoformat(timespec='seconds')}"]) + "\n"
@@ -88,13 +99,24 @@ def main():
     p.add_argument("--model", required=True, help="weights file, e.g. weights/yolo26n.pt")
     p.add_argument("--name", required=True, help="run name; must not exist yet")
     p.add_argument("--project", default="runs", help="folder for the runs (default: runs)")
+    p.add_argument("--aug-channels", action="store_true",
+                   help="brightness and contrast augmentation of RGB and IR (4-channel data only, see tools/augment_4ch.py)")
+    p.add_argument("--aug-rgb-drop", action="store_true",
+                   help="blank the RGB channels of 30%% of the training pictures (4-channel data only, see tools/augment_4ch.py)")
+    p.add_argument("--aug-rgb-shift", action="store_true",
+                   help="move the RGB channels of 80%% of the training pictures by up to 6 px (4-channel data only, see tools/augment_4ch.py)")
+    p.add_argument("--aug-combo", default="",
+                   help='any mix of the 4-channel augmentations with a settable RGB shift, e.g. "shift=24,drop=0.3,channels=1" '
+                        "(shift = max RGB shift in px, drop = chance the RGB is blanked, channels = brightness/contrast; see ComboTrainer in tools/augment_4ch.py)")
+    p.add_argument("--midfusion", action="store_true",
+                   help="train a mid-fusion model (tools/midfusion.py): --model must be a file made by tools/make_midfusion_init.py; takes the augmentations of --aug-combo")
     p.add_argument("--dry-run", action="store_true", help="check the channels and the run name, then stop")
     a, extra = p.parse_known_args()  # everything left over must be an Ultralytics key=value
     overrides = parse_overrides(extra)
     data_yaml = Path(a.data_yaml).expanduser().resolve()
     a.data_yaml = data_yaml
 
-    have, need = model_channels(a.model), data_channels(data_yaml)
+    have, need = (4 if a.midfusion else model_channels(a.model)), data_channels(data_yaml)   # a mid-fusion model takes 4 channels as a whole (its first conv takes 3, per path)
     if have != need:
         raise SystemExit(f"channels do not match: the model takes {have}, the data has {need} "
                          f"(`channels:` in {data_yaml.name}). Use a model with {need} input channels.")
@@ -108,6 +130,50 @@ def main():
 
     from ultralytics import YOLO
 
+    if a.aug_channels:
+        if need != 4:
+            raise SystemExit("--aug-channels needs 4-channel data (fusion)")
+        from augment_4ch import ChannelTrainer
+
+        overrides["trainer"] = ChannelTrainer  # a class: not written to the yaml, see run_record
+    if a.aug_rgb_shift:
+        if need != 4:
+            raise SystemExit("--aug-rgb-shift needs 4-channel data (fusion)")
+        if a.aug_channels or a.aug_rgb_drop:
+            raise SystemExit("--aug-rgb-shift cannot be used with --aug-channels or --aug-rgb-drop (one trainer class)")
+        from augment_4ch import RGBShiftTrainer
+
+        overrides["trainer"] = RGBShiftTrainer
+    if a.aug_rgb_drop:
+        if need != 4:
+            raise SystemExit("--aug-rgb-drop needs 4-channel data (fusion)")
+        if a.aug_channels:
+            raise SystemExit("--aug-rgb-drop and --aug-channels cannot be used together (one trainer class)")
+        from augment_4ch import RGBDropTrainer
+
+        overrides["trainer"] = RGBDropTrainer
+    if a.midfusion and not a.aug_combo:
+        a.aug_combo = "shift=0"
+    if a.aug_combo:
+        if need != 4:
+            raise SystemExit("--aug-combo needs 4-channel data (fusion)")
+        if a.aug_channels or a.aug_rgb_drop or a.aug_rgb_shift:
+            raise SystemExit("--aug-combo replaces --aug-channels, --aug-rgb-drop and --aug-rgb-shift: use only one way")
+        from augment_4ch import ComboTrainer
+
+        combo = {"shift": 0, "drop": 0.0, "channels": 0}
+        for part in a.aug_combo.split(","):
+            k, v = part.split("=")
+            if k.strip() not in combo:
+                raise SystemExit(f"unknown --aug-combo key {k!r}; use shift, drop, channels")
+            combo[k.strip()] = float(v)
+        ComboTrainer.combo = combo
+        overrides["trainer"] = ComboTrainer
+        if a.midfusion:
+            from midfusion import MidTrainer
+
+            overrides["trainer"] = MidTrainer
+        print("aug-combo:", combo)
     YOLO(a.model).train(data=str(data_yaml), project=str(Path(a.project).resolve()), name=a.name,
                         exist_ok=True, **overrides)
     info = data_yaml.parent / "split_info.yaml"

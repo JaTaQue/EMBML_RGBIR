@@ -1,6 +1,6 @@
 """Build Metadata/clips.csv: one row per RGBT-Tiny clip and per kept Anti-UAV video (see Metadata/readme.md).
 
-    python tools/make_metadata.py [--labels v0] [--data <data folder>] [--frames 12]
+    python tools/make_metadata.py [--labels v0] [--datasets rgbt auav] [--data <data folder>] [--frames 12]
 
 RGBT-Tiny: reads the YOLO labels of version --labels (<data>/rgbt-tiny/yolo_<labels>/labels/<clip>/{01,00}/*.txt, made by
 convert_rgbt.py for v0 and by apply_fixes.py for the later versions) and the RGB pictures (for brightness).
@@ -49,7 +49,7 @@ import yaml
 from common import data_dir
 
 ROOT = Path(__file__).resolve().parents[1]
-META = ROOT / "Metadata"
+META = ROOT / "metadata" if (ROOT / "metadata").exists() else ROOT / "Metadata"  # the folder was renamed
 DRONE, PLANE = 5, 6
 
 HEADER = ["clip", "dataset", "recording", "session", "n_frames", "drone_boxes_ir",
@@ -85,10 +85,11 @@ def brightness(raw, clip, n):
     return statistics.median(p25), statistics.median(mean)
 
 
-def refresh_sessions(rows, out):
+def refresh_sessions(rows, out, datasets):
     """Write the counts of every session (clips, frames, IR drone boxes) into Metadata/sessions.csv, in place.
 
     The counts depend on the label version, so they are made here and not by hand. The other columns are kept.
+    Only the sessions of `datasets` are checked and updated; the other rows are written back as they are.
     Stops if a recording listed in sessions.csv has no clip, or a session has no clip. Returns the changes."""
     found = {(r["dataset"], r["recording"]) for r in out}
     got = defaultdict(lambda: [0, 0, 0])
@@ -99,6 +100,8 @@ def refresh_sessions(rows, out):
         g[2] += r["drone_boxes_ir"]
     changes = []
     for s, r in rows.items():
+        if r["dataset"] not in datasets:
+            continue
         missing = [rec for rec in r["recordings"].split() if (r["dataset"], rec) not in found]
         if missing or s not in got:
             raise SystemExit(f"session {s}: recordings without a clip: {' '.join(missing) or 'all'}. "
@@ -206,11 +209,13 @@ def rgbt_rows(tiny, labels, nframes, rec_session):
     return out
 
 
-def write_info(labels, n_rows):
+def write_info(labels, datasets, n_rows):
     """Metadata/info.yaml: which label version the label-dependent tables were built from."""
     sha = ROOT / "annotations" / "authors_files.sha256"
     info = {
-        "labels": {"rgbt": labels, "auav": "unversioned"},
+        "datasets": list(datasets),
+        "labels": {"rgbt": labels if "rgbt" in datasets else "not built",
+                   "auav": "unversioned" if "auav" in datasets else "not built"},
         "authors_files_sha256": sha.read_text().split()[0] if sha.exists() else "NA",
         "built": {"clips.csv": {"script": "tools/make_metadata.py", "date": datetime.date.today().isoformat(),
                                 "rows": n_rows}},
@@ -225,22 +230,27 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--labels", default="v0", help="RGBT-Tiny label version (default v0, the authors' labels)")
     p.add_argument("--data", help="data folder (else the EMBML_DATA environment variable)")
+    p.add_argument("--datasets", nargs="+", choices=["rgbt", "auav"], default=["rgbt", "auav"],
+                   help="which datasets go into clips.csv (default both; Anti-UAV needs convert_antiuav.py first)")
     p.add_argument("--frames", type=int, default=12, help="RGB pictures per clip for the brightness")
     a = p.parse_args()
     data = data_dir(a.data)
     rec_session, rows = read_sessions()
 
-    out = rgbt_rows(data / "rgbt-tiny", a.labels, a.frames, rec_session)
-    out += auav_rows(data / "anti-uav", a.frames, rec_session)
-    changes = refresh_sessions(rows, out)
+    out = []
+    if "rgbt" in a.datasets:
+        out += rgbt_rows(data / "rgbt-tiny", a.labels, a.frames, rec_session)
+    if "auav" in a.datasets:
+        out += auav_rows(data / "anti-uav", a.frames, rec_session)
+    changes = refresh_sessions(rows, out, a.datasets)
 
     with open(META / "clips.csv", "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=HEADER)
         w.writeheader()
         w.writerows(out)
-    write_info(a.labels, len(out))
+    write_info(a.labels, a.datasets, len(out))
 
-    for ds in ("rgbt", "auav"):
+    for ds in a.datasets:
         r = [x for x in out if x["dataset"] == ds]
         print(f"{ds}: {len(r)} clips, {sum(x['n_frames'] for x in r)} frames, "
               f"{sum(x['drone_boxes_ir'] for x in r)} IR and {sum(x['drone_boxes_rgb'] for x in r)} RGB drone boxes")

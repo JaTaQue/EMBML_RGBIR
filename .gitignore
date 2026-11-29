@@ -6,3 +6,7 @@ runs/
 Metadata/clips.csv
 Metadata/boxes_drone.csv
 Metadata/info.yaml
+metadata/clips.csv
+metadata/boxes_drone.csv
+metadata/frames.csv
+metadata/info.yaml

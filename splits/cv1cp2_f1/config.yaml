@@ -1,0 +1,3 @@
+version: cv1cp2_f1
+source: cv1_f1
+copy-paste: 3000 synthetic pictures added to train (tools/make_copypaste.py, drones from the fold's train drone scenes only); val and test unchanged

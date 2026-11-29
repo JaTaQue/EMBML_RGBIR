@@ -1,0 +1,3 @@
+version: cv1cap300_f1
+source: cv1_f1
+cap: 300 drone-free frames per session, evenly spaced (tools/make_cap.py); drone frames, val and test unchanged
