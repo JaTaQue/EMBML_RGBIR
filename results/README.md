@@ -52,7 +52,7 @@ IR model (SGD, 60 ep) plus the older RGB model (AdamW, 30 ep, RGB boxes) of the 
 | IR only (n) | 0.592 | 0.916 | 0.880 |
 | IR + RGB late fusion | 0.594 | 0.926 | 0.895 |
 
-AP does not move (the box comes from IR); AP50 and recall gain about +0.010 and +0.015 on every seed. Cost: two models, 5.1 M parameters, 9.6 GFLOPs.
+AP does not move (the box comes from IR); AP50 and recall gain about +0.010 and +0.015 on every seed. Cost: two models, 5.1 M parameters, 9.4 GFLOPs.
 
 ## TP, FP, FN at a threshold chosen on val (`tools/counts_uavcb.py`)
 
