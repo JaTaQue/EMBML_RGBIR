@@ -1,3 +1,0 @@
-version: cv1v5_f1
-cv1_f1 (see splits/cv1_f1/config.yaml) plus the 40 Anti-UAV videos of v5, all in train
-val and test unchanged from cv1_f1

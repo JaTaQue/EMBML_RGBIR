@@ -1,87 +1,67 @@
 # EMBML_RGBIR
 
-RGB + IR drone detection on small hardware. This page explains the data, split, training and results part of the repo.
+RGB + IR drone detection on small hardware, on the **UAV-CB** dataset. This page explains the data, split, training and results part of the repo.
+(The earlier work on RGBT-Tiny and Anti-UAV is on the branch `legacy-rgbt-tiny-antiuav`.)
 
 ## What is where
 
 | Folder | What it holds |
 |---|---|
-| `Metadata/` | tables about the data: `sessions.csv` (our grouping, in git) and the tables built from the labels (`clips.csv`, `boxes_drone.csv`, local only) |
-| `splits/` | which clip is train, val or test: one folder per split version |
-| `annotations/` | our fixes to the authors' labels: one folder per label version |
-| `results/`, `models/` | what we trained: one row per run, and the models that matter |
-| `tools/` | scripts to convert the data, fix labels, build the metadata tables and lists, and train |
-| `raspberry/` | tracker and stream simulator for the Raspberry Pi |
+| `tools/` | scripts to convert the data, train, evaluate and make figures (`tools/README.md` lists them in the order you use them) |
+| `splits/official/` | the authors' train / val / test split as a table (`assignment.csv`, `config.yaml`) |
+| `annotations/` | how the labels are made from the authors' LabelMe boxes, what is known about them, hashes of the authors' files |
+| `metadata/pairs.csv` | one row per picture pair: split, background, drone model, box sizes, RGB-IR box gap |
+| `results/`, `models/` | what we trained: one row per run (`runs.csv`, val), the test metrics (`test_metrics.csv`), and the models that matter |
+| `hpc/` | the Slurm script for the TalTech HPC |
+| `raspberry/` | the Raspberry Pi 5 pipeline (stream simulator, detector, tracker, benchmark; Hailo-8 runtime) |
+| `data_eval/`, `eval_results/`, `models/first_hef_RGB_hailo_model/` | outputs and the model of the first Pi 5 + Hailo run (an older RGB-only model of another dataset; to be redone with a UAV-CB model) |
 
-The pictures and the authors' labels are **not** in git (research use only). Each person gets them from the
-authors. Only small text files are in git.
+The pictures are **not** in git (the dataset licence is CC BY-NC 4.0, and the files are 3 GB). Only small text files are in git.
 
-## The idea in six lines
+## The dataset in five lines
 
-1. The authors' labels (**annotations**) are converted once into YOLO **labels** (v0). They are never edited.
-2. Our corrections are a small file, `annotations/vN/fixes.csv`. v0 plus the fixes gives labels vN.
-3. The split is a table, `splits/vN/assignment.csv`: one row per clip with its group and split.
-   A group (clips of one place) is never cut, so the same place is not in train and test.
-4. A script turns the split and the label version into the lists that YOLO needs (`train.txt`, ...).
-5. Training takes only a data yaml, and every run saves a record of the split and labels it used.
-6. Runs that matter are added to a shared table, `results/runs.csv`, and the important models go to `models/`.
-
-```
-authors' data -> convert -> labels v0 -> (+ fixes) -> labels vN
-                                                          |
-assignment.csv ---------------------------> build_lists --+--> train.txt, val.txt, test.txt, data yaml
-                                                                                  |
-                                                      results/runs.csv, models/ <-+-- train
-```
-
-Pictures and labels sit side by side (`images/` and `labels/`), and YOLO finds a label by swapping `images`
-for `labels` in the path. Nothing is moved into train, val or test folders: the split is only lists of names.
+[UAV-CB](https://github.com/hye999/UAV-CB) (Huang et al., CVPR 2026): 3,393 RGB-thermal picture pairs of one drone each, five backgrounds (building, cloud, ground, powerline, vegetation), two drone models. RGB 1920 x 1080, thermal 640 x 512, **hardware-synchronised but not pixel-registered** (the two boxes of one drone are a median 8 px apart in thermal pixels; drones are 28 px median). Official split 2,032 / 679 / 682, **random over pictures**: the same places are in train, val and test, so it does not measure generalisation to new places. Facts and caveats: `annotations/README.md`, `splits/official/config.yaml`.
 
 ## Quick start
 
-Install the packages first: `pip install -r requirements.txt` (Python 3.12).
-
 ```
-export EMBML_DATA=<your data folder>          # holds rgbt-tiny/ and anti-uav/
-python tools/convert_rgbt.py                  # authors' labels -> YOLO labels v0
-python tools/convert_antiuav.py               # Anti-UAV videos -> frames and labels
-python tools/convert_fusion_images.py         # 4-channel PNGs (R, G, B, IR); --dataset auav for Anti-UAV
-python tools/apply_fixes.py v1                # labels v1 = v0 + annotations/v1/fixes.csv
-python tools/build_all.py v1                  # labels (if missing) and the Metadata tables for v1: clips.csv, boxes_drone.csv
+pip install -r requirements.txt                    # Python 3.12
+export EMBML_DATA=<your data folder>               # will hold uav-cb/
+# 1. put the authors' files in $EMBML_DATA/uav-cb/data (unzip the 3 GB archive) and the split lists in $EMBML_DATA/uav-cb/split
+#    (UAV-CB_split.zip from the authors' GitHub page); hashes: annotations/authors_files.sha256
+python tools/convert_uavcb.py                      # 4-channel PNGs + IR labels + splits/official
+python tools/make_uavcb_variants.py                # RGB-only and IR-only copies
+python tools/make_uavcb_rgblabels.py               # RGB boxes for the RGB-only model
+(cd $EMBML_DATA/uav-cb && cp -al rgb/images rgb_own/images)
+python tools/make_uavcb_metadata.py                # metadata/pairs.csv
 python tools/make_4ch_weights.py --model weights/yolo26n.pt --out weights/yolo26n_4ch.pt   # fusion only
-python tools/build_lists.py v3 --images fusion --labels v1
-python tools/train.py --data-yaml $EMBML_DATA/rgbt-tiny/splits/v3/labels_v1/fusion/fusion.yaml \
-    --model weights/yolo26n_4ch.pt --name fusion_v3_v1 imgsz=640 epochs=30
-python tools/save_run.py runs/fusion_v3_v1 --model --note "why this run, what it showed"   # share it
+python tools/train.py --data-yaml $EMBML_DATA/uav-cb/ir/ir.yaml --model weights/yolo26n.pt --name ir_uavcb_sgd_e60_s0 \
+    imgsz=640 batch=16 seed=0 epochs=60 optimizer=SGD lr0=0.01 deterministic=True patience=0 hsv_h=0 hsv_s=0 hsv_v=0
+python tools/eval_coco.py --split test ir_uavcb_sgd_e60_s0:ir
+python tools/save_run.py runs/ir_uavcb_sgd_e60_s0 --note "why this run, what it showed"
 ```
 
-`--images` is `rgb`, `ir` or `fusion`. `--datasets rgbt` leaves Anti-UAV out of the lists.
-Get `yolo26n.pt` first (Ultralytics downloads it the first time you load it by name) and put it in `weights/`.
-Fusion needs the 4-channel copy, made by `make_4ch_weights.py`; `train.py` stops if the model and the data differ in channels.
+Get `yolo26n.pt` first (Ultralytics downloads it the first time you load it by name) and put it in `weights/`. Fusion needs the 4-channel copy; `train.py` stops if the model and the data differ in channels. Always set `optimizer=SGD lr0=0.01`: with `optimizer=auto` Ultralytics ignores `lr0` and picks AdamW, which made the first fusion runs look much worse than IR-only. The mid-fusion model and the training of a mid-fusion run are described in `tools/README.md`.
 
-`build_all.py vN` builds the metadata tables of a label version (it needs the Anti-UAV conversion first). They are **not in git**: everyone builds
-them locally, and `Metadata/info.yaml` records which label version they came from. See `Metadata/readme.md`.
+## Results in one table (official test, 682 pictures, YOLO26n, 3 seeds, COCO AP)
+
+Numbers from `results/test_metrics.csv`; the same table with more columns and the val numbers is in `results/README.md`.
+
+| Model | Recipe | AP | AP50 | Recall at 0.05 FA/pic | Parameters | GFLOPs |
+|---|---|---|---|---|---|---|
+| IR only | AdamW auto, 30 epochs | 0.575 | 0.910 | 0.855 | 2.53 M | 4.7 |
+| RGB only (RGB boxes) | AdamW auto, 30 epochs | 0.574 | 0.909 | 0.846 | 2.53 M | 4.7 |
+| Early fusion (4 channels) | AdamW auto, 30 epochs | 0.516 | 0.834 | 0.737 | 2.53 M | 4.7 |
+| IR only | SGD, 60 epochs | 0.592 | 0.916 | 0.880 | 2.53 M | 4.7 |
+| Early fusion | SGD, 60 epochs, RGB shift 24 px | 0.587 | 0.906 | 0.869 | 2.53 M | 4.7 |
+| **Mid fusion** (two backbones) | SGD, 60 epochs, RGB shift 24 px | **0.606** | **0.940** | **0.918** | 4.10 M | 7.6 |
+
+Read it with care: one dataset, a random split, a test set scored several times during the work (the recipe was chosen on val; the val advantage of mid fusion over IR-only is only +0.005 AP against +0.014 on test), a mid-fusion control run (IR trained as long) on one seed only. Details, the error analysis and the cost of the runs: `results/README.md`.
 
 ## Rules
 
-- A split version or a label version is never edited after use. A change makes a new version.
-- The tables in `Metadata/` that come from the labels are rebuilt with `tools/build_all.py` after a new label version, never edited by hand.
-- Compare models only when they used the same split version and the same label version.
-- `build_lists.py` stops if a group or recording is in two splits (`tools/check_split.py` does the same check), or if a picture has no label file.
-- Each run folder gets `run_info.yaml` and `split_info.yaml`, with the settings, versions and hashes.
-- A row in `results/runs.csv` is never edited and a model in `models/` is never replaced. A correction is a new run.
-
-## Results so far
-
-Two baselines on the official RGBT-Tiny split (val = test, so these are test numbers; last epoch, 30 epochs, trained on the HPC):
-
-| Run | Images | mAP50 | mAP50-95 |
-|---|---|---|---|
-| `rgb_all_n640_e30_official_s0` | RGB | 0.371 | 0.161 |
-| `fusion_n640_e30_official_s0` | RGB + IR | 0.423 | 0.193 |
-
-These are overall numbers for all 7 classes. The official split leaks places between train and test (by our session grouping, 93% of the
-test frames are in places that also hold train clips), so they are a reference and not a measure of how well drones are found in new places.
-The full table is `results/runs.csv`.
-
-More details: `splits/README.md`, `annotations/README.md`, `results/README.md`, `tools/README.md`.
+- The authors' files and labels are never edited. Our YOLO labels are made by `tools/convert_uavcb.py` and `tools/make_uavcb_rgblabels.py` from the authors' boxes.
+- A split version is never edited after use: a new split is a new folder in `splits/`.
+- A row in `results/runs.csv` is never edited and a model in `models/` is never replaced: make a new run with a new name.
+- Judge by **val**, report **test** once at the end; one seed is not a result (seed noise is about 0.005 to 0.01 AP).
+- Always state the model's size and cost next to its accuracy (the `Parameters` and `GFLOPs` columns).

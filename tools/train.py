@@ -1,12 +1,12 @@
 """Train a YOLO model on a data yaml and keep a record of the run.
 
     python tools/train.py --data-yaml <data yaml> --model weights/yolo26n_4ch.pt \\
-        --name fusion_v3_s0 imgsz=640 epochs=30 batch=8 seed=0
-    python tools/train.py --data-yaml <data yaml> --model weights/yolo26n.pt --name rgb_v3_s0 --dry-run
+        --name fusion_uavcb_s0 imgsz=640 epochs=30 batch=8 seed=0
+    python tools/train.py --data-yaml <data yaml> --model weights/yolo26n.pt --name ir_uavcb_s0 --dry-run
 
 This script knows nothing about splits, image kinds or datasets. The data yaml comes from
-tools/build_lists.py (which checks the split and writes the lists), or from any other
-Ultralytics dataset. What it does:
+tools/convert_uavcb.py / tools/make_uavcb_variants.py (fusion/fusion.yaml, ir/ir.yaml, rgb/rgb.yaml, rgb_own/rgb_own.yaml
+in the UAV-CB data folder) or from any other Ultralytics dataset. What it does:
   1. check that the data channels (`channels:` in the yaml, default 3) match the model input
   2. refuse a run name that already exists, so a result is never overwritten
   3. train with Ultralytics; every key=value after the options goes to it unchanged
@@ -95,7 +95,7 @@ def run_record(args, overrides):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--data-yaml", required=True, help="Ultralytics data yaml (from build_lists.py or any dataset)")
+    p.add_argument("--data-yaml", required=True, help="Ultralytics data yaml (from convert_uavcb.py or any dataset)")
     p.add_argument("--model", required=True, help="weights file, e.g. weights/yolo26n.pt")
     p.add_argument("--name", required=True, help="run name; must not exist yet")
     p.add_argument("--project", default="runs", help="folder for the runs (default: runs)")

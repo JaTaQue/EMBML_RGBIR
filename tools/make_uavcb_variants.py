@@ -5,7 +5,7 @@
 Reads <root>/fusion/{images,labels}/<split>/ (4-channel PNG, R G B IR, from tools/convert_uavcb.py) and writes
 <root>/rgb/ and <root>/ir/, each with images/<split>/<name>.png (3 channels, saved the way cv2 and Ultralytics expect),
 labels/<split>/<name>.txt (a COPY, not a link: Ultralytics writes a label cache next to the labels, and jobs that share one
-cache crash), <split>.txt lists and a yaml (3 channels, one class). IR is repeated into three channels, as in tools/predict.py.
+cache crash), <split>.txt lists and a yaml (3 channels, one class). IR is repeated into three channels.
 """
 
 import argparse
@@ -15,6 +15,8 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+
+from common import data_dir
 
 
 def work(a):
@@ -34,10 +36,10 @@ def work(a):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--root", default=str(Path.home() / "ias0360/data/uav-cb"))
+    ap.add_argument("--root", default=None, help="UAV-CB data folder (default: $EMBML_DATA/uav-cb)")
     ap.add_argument("--workers", type=int, default=8)
     a = ap.parse_args()
-    root = Path(a.root)
+    root = Path(a.root) if a.root else data_dir(None) / "uav-cb"
     for split in ("train", "val", "test"):
         files = sorted((root / "fusion" / "images" / split).glob("*.png"))
         with Pool(a.workers) as pool:

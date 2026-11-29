@@ -84,8 +84,8 @@ SHIFT_P = 0.8
 def rgb_shift(img, max_shift=RGB_SHIFT, p=SHIFT_P):
     """img: (B, 4, H, W). With probability p per picture, move the RGB channels (0-2) by a random whole number of pixels
     in x and y (each from -max_shift to +max_shift), IR (channel 3) stays. The picture edge is filled by repeating its border.
-    Why: in RGBT-Tiny the RGB and IR pictures of one drone are 3 to 4 px apart and the gap changes from frame to frame, but the
-    labels follow the IR picture. This teaches the model that RGB is only roughly aligned. Returns a new tensor."""
+    Why: in UAV-CB the RGB and IR pictures of one drone are a median 8 px apart (3 to 4 px in RGBT-Tiny) and the gap changes from frame
+    to frame, but the labels follow the IR picture. This teaches the model that RGB is only roughly aligned. Returns a new tensor."""
     b, _, h, w = img.shape
     out = img.clone()
     pad = torch.nn.functional.pad(img[:, :3], (max_shift,) * 4, mode="replicate")

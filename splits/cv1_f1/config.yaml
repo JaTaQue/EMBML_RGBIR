@@ -1,8 +1,0 @@
-version: cv1_f1
-unit: group
-dataset: rgbt only (made from splits/v4 by tools/make_cv.py)
-test: the 4 v4 test sessions, unchanged
-val_drone_sessions: ['S018', 'S024']
-val_sessions: ['S000', 'S008', 'S018', 'S020', 'S024', 'S035', 'S037']
-val_frames: 13113
-labels: v1

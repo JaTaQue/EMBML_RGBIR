@@ -1,1 +1,4 @@
-d141d5fc89eaef53447f08820c79f43162ae0e2b9ae5ac08b0ca358c0fcfb415
+# SHA-256 of the authors' UAV-CB files as downloaded on 2026-11-29 (check with: sha256sum -c annotations/authors_files.sha256 from the folder holding the files)
+# uavcb.zip is the 3.03 GB archive of https://drive.google.com/file/d/1ojojmfWqKAFj-tpKt0kKlnc1cH805Ewp (linked from https://github.com/hye999/UAV-CB)
+adc589589368c0cfeff41e1512b2e1f243ab6b43e82287ad048bc6d4ac97bf43  uavcb.zip
+ebb5be8114bb2ee8521e021acbfab46ba4a80e6fe22cf9d85b2af9695d5e34d8  UAV-CB_split.zip

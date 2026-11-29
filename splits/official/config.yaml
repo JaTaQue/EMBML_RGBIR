@@ -1,0 +1,8 @@
+version: official
+dataset: uavcb
+source: the authors' split (UAV-CB_split.zip in https://github.com/hye999/UAV-CB), 6:2:2
+unit: picture; random inside each (category, drone model) block, NOT a split by place or flight
+group: category_uav (10 blocks, for reporting only; every block is in train, val and test, so the same places are in all three)
+pictures: train 2032, val 679, test 682
+rgb_to_thermal_map: fitted on the train pairs only, see <data>/uav-cb/fusion/rgb2ir.json
+note: the frame ids were renumbered after hand selection, neighbouring ids are NOT neighbours in time

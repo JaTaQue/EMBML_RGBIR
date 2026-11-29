@@ -1,9 +1,0 @@
-# Split v5 (made 2026-11-21), status: PENDING HUMAN REVIEW (the Anti-UAV data is not approved)
-version: v5
-unit: group
-rule: v5 = v4 (unchanged rows, val and test identical) + the kept Anti-UAV videos, all in train, group = recording (date_time part of the video name)
-anti_uav_kept_videos: 40
-anti_uav_recordings: 18
-gates: median RGB-IR fit residual <= 5 px and plausible scale (anti-uav/anti-uav-decisions.md D0, D1)
-tools: tools/antiuav_register.py, tools/antiuav_convert.py
-assignment_sha256: 6aed93a0ec63bcdd026906ba6cb121f3c1c09990bc3ffb5375afee7c0e9e6832

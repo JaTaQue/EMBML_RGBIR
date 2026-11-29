@@ -1,50 +1,25 @@
 # annotations/
 
-Our fixes to the authors' labels. The authors' labels are never edited, and they are not in git
-(research use only). A label version is the authors' labels (v0) plus the fixes of that version.
+How the labels of UAV-CB are made and what we know about them. The authors' labels are **never edited**; our YOLO labels are made from them by a script.
 
-```
-annotations/
-  v1/
-    fixes.csv    all our fixes up to v1 (one row per change)
-    info.yaml    version, parent, date, hash of fixes.csv once sealed
-```
+## What the authors give
 
-A finished version is never edited. New fixes make a new folder (v2) that holds all the rows of v1
-plus the new ones. v1 is empty: with no fixes it gives labels identical to v0.
+- Per picture pair, two **LabelMe JSON** files: `<category>/visible/<category>_visible_<uav>_<frame>.json` (RGB, 1920 x 1080) and `<category>/thermal/<category>_thermal_<uav>_<frame>.json` (thermal, 640 x 512). 3,393 pairs, 6,786 files.
+- Checked on 2026-11-29 over all 6,786 files: exactly **one shape per file**, a `rectangle` with **4 points**, label `drone`, `difficult` is False everywhere, `attributes` and `flags` are empty, no group ids. Three LabelMe versions made the files (2.5.3: 312 files, 2.5.4: 4,488, 3.2.6: 1,986). Use the minimum and maximum of the points as the box (the authors say 2 or 4 points can occur; here all have 4).
+- The two boxes of a pair are **drawn on their own picture** (the RGB box on the RGB picture, the thermal box on the thermal picture). The two pictures are only coarsely registered, so the two boxes of one drone are a median 8 px apart in thermal pixels (90th percentile 25 px; drones are 28 px median): the labels are right, the pictures are not aligned. See `metadata/pairs.csv` (`gap_px`).
+- No attributes (day/night, distance, difficulty), no scene or sequence id, no EXIF. Timestamps are burned into the pictures only.
+- Integrity: `authors_files.sha256` has the hashes of the archive and the split zip as downloaded.
 
-## fixes.csv
+## What we make from them (`tools/convert_uavcb.py`, `tools/make_uavcb_rgblabels.py`)
 
-`box_id,action,old_box,new_value,reason,reviewer,date`
+| Label set | Box | Used for | Where it is written |
+|---|---|---|---|
+| **thermal (IR) label** | the thermal box, class 0 `drone`, normalised to 640 x 512 | the IR-only, early fusion, mid fusion and late fusion models (the labels follow the IR picture, as in the fusion datasets before) | `<data>/uav-cb/fusion/labels`, copied to `ir/labels` |
+| **RGB label** | the RGB box mapped into the thermal frame with the fixed affine map (fitted on the train pairs only, `fusion/rgb2ir.json`), clipped to the frame | the RGB-only model, so that the model is trained on a box that sits on its own picture | `<data>/uav-cb/rgb_own/labels` |
 
-| Column | Meaning |
-|---|---|
-| `box_id` | `rgbt/<clip>/<frame>/<rgb or ir>/<n>`. n is the line number (from 0) in the v0 label file of that frame and modality. For `add` use `new1`, `new2`, ... |
-| `old_box` | the box as it is in v0, a copy of its label line (for example `5 0.696875 0.818359 0.034375 0.019531`). Needed for every action except `add`. If it does not match v0, the script stops, so a fix can never change another box |
-| `action` | `ok` reviewed, no change; `remove`; `relabel` (new_value = class name); `resize` (new_value = `x y w h` in pixels, top-left corner); `add` (new_value = `class x y w h`) |
-| `reason`, `reviewer`, `date` | why, who, when. Fill them in, so a change can be discussed later |
+Six pairs (4 train, 2 val) have an RGB box outside the warped frame and are left out of the RGB-only lists. An RGB-only model trained on the thermal box was a mistake (AP 0.17 instead of 0.57): always use the label of the picture the model sees.
 
-A fix on an `ir` box also changes the fusion labels, because those are the IR labels. Only RGBT-Tiny
-boxes are supported; Anti-UAV labels are not versioned yet.
+## Fixes
 
-## Same authors' files for everyone
-
-`annotations/authors_files.sha256` holds a hash of the authors' four COCO label files. `convert_rgbt.py` stops if the files on a computer give a different hash, because labels built from different files are not the same version. The hash is also written to `labels_info.txt` and `split_info.yaml`.
-
-## Use
-
-```
-python tools/convert_rgbt.py                    # once: the authors' labels as YOLO labels (v0)
-python tools/apply_fixes.py v1                  # v0 + annotations/v1/fixes.csv -> labels v1
-python tools/apply_fixes.py v1 --seal           # when the fixes are final: stores the hash of fixes.csv
-python tools/build_all.py v1                    # labels v1 if missing, then the Metadata tables built from them
-python tools/build_lists.py v3 --images fusion --labels v1
-```
-
-`box_id` in `Metadata/boxes_drone.csv` always uses the **v0** line numbers that `fixes.csv` uses, in every label version, so a box found in the table
-can be fixed by copying its `box_id`. Boxes added by a fix are `new1`, `new2`, ... The table also has a `review` column made from `fixes.csv`
-(`not_reviewed`, `reviewed_ok`, `fixed`, `added`). After a new label version, run `build_all.py` again. See `Metadata/readme.md`.
-
-After `--seal`, the script stops if `fixes.csv` of that version has changed.
-Compare models only when they used the same split version and the same label version. Both are
-written into `split_info.yaml` and the run folder.
+None so far: no label error was found. The older RGBT-Tiny work had a fix system (`annotations/vN/fixes.csv` applied by a script, labels v0 plus fixes = labels vN) for wrong or missing drone boxes; it is on the branch `legacy-rgbt-tiny-antiuav`. If label errors are found in UAV-CB, add them the same way (a small table of corrections, never edit the authors' JSON) and make a new label version.
+Open checks: how loose the boxes are on 15 to 20 px drones; whether the rare very large boxes (>64 px) are drawn consistently; the pairs where the drone is hardly visible in IR (the 57 false negatives of the mid fusion model, see the README of the repo).

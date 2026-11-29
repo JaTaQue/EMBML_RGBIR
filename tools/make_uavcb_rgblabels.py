@@ -17,6 +17,8 @@ from pathlib import Path
 
 import numpy as np
 
+from common import data_dir
+
 W, H = 640, 512
 
 
@@ -27,9 +29,9 @@ def box(path):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--root", default=str(Path.home() / "ias0360/data/uav-cb"))
+    ap.add_argument("--root", default=None, help="UAV-CB data folder (default: $EMBML_DATA/uav-cb)")
     a = ap.parse_args()
-    root = Path(a.root)
+    root = Path(a.root) if a.root else data_dir(None) / "uav-cb"
     M = json.load(open(root / "fusion" / "rgb2ir.json"))
     ax, bx = M["x"]; ay, by = M["y"]
     out = root / "rgb_own"

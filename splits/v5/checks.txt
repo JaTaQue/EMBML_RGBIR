@@ -1,6 +1,0 @@
-rgbt train:  77 clips, 24 groups,  31922 frames, boxes (IR) {'ship': 65400, 'car': 277422, 'cyclist': 62114, 'pedestrian': 89511, 'bus': 14733, 'drone': 8513, 'plane': 12388}
-rgbt val  :  21 clips,  6 groups,   7380 frames, boxes (IR) {'ship': 0, 'car': 142, 'cyclist': 123, 'pedestrian': 48562, 'bus': 0, 'drone': 2080, 'plane': 4026}
-rgbt test :  17 clips,  9 groups,   7399 frames, boxes (IR) {'ship': 13036, 'car': 19701, 'cyclist': 7322, 'pedestrian': 12827, 'bus': 2802, 'drone': 2555, 'plane': 2640}
-auav train: 40 videos
-checks: passed (no group or recording in two splits, no clip twice, no empty split, val and test only rgbt)
-auav train: 40 kept videos, 18 recordings, 3517 frames (27 without a drone), 3490 drone boxes (IR), sizes 9.4-81.0 px, median 33.3 px (made by tools/antiuav_convert.py; v5 = v4 + these, val and test identical to v4)

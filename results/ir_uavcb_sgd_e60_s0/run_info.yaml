@@ -1,0 +1,13 @@
+name: ir_uavcb_sgd_e60_s0
+data_yaml: /gpfs/mariana/smbhome/markkk/data/uav-cb/ir/ir.yaml
+model: weights/yolo26n.pt
+settings: {'workers': 8, 'epochs': 60, 'imgsz': 640, 'batch': 16, 'seed': 0, 'deterministic': True, 'patience': 0, 'save_period': 5, 'hsv_h': 0, 'hsv_s': 0, 'hsv_v': 0, 'optimizer': 'SGD', 'lr0': 0.01}
+aug_channels: False
+aug_rgb_drop: False
+aug_rgb_shift: False
+aug_combo: 
+command: tools/train.py --data-yaml /gpfs/mariana/home/markkk/ias0360/data/uav-cb/ir/ir.yaml --model weights/yolo26n.pt --name ir_uavcb_sgd_e60_s0 workers=8 epochs=60 imgsz=640 batch=16 seed=0 deterministic=True patience=0 save_period=5 hsv_h=0 hsv_s=0 hsv_v=0 optimizer=SGD lr0=0.01
+code_commit: f04b83b07d6136d0eddad7ffcad3aac36c109170
+host: amp2.hpclocal
+slurm_job: 1130019
+started: 2026-11-28T23:18:10

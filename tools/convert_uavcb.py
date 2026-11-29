@@ -10,8 +10,7 @@ Output: <out>/images/<split>/<name>.png, <out>/labels/<split>/<name>.txt, <out>/
 
 RGB registration: the authors only "coarsely register RGB to the thermal field of view via cropping, followed by resizing to 640 x 512".
 We do the same with one fixed affine map  x' = ax x + bx, y' = ay y + by  (RGB 1920 x 1080 -> thermal 640 x 512), fitted by least squares
-(3 rounds of 3-sigma trimming) on the box centres of the TRAIN pairs only. The RGB is blurred (sigma 0.4 / scale) before warping, as in
-antiuav_convert.py. Where the warped RGB does not cover the thermal frame the picture is black. The pairs stay misregistered by a few
+(3 rounds of 3-sigma trimming) on the box centres of the TRAIN pairs only. The RGB is blurred (sigma 0.4 / scale) before warping. Where the warped RGB does not cover the thermal frame the picture is black. The pairs stay misregistered by a few
 px up to 20 px (median about 8 px on 28 px drones): this is how the dataset is built, not a conversion error.
 """
 
@@ -98,6 +97,7 @@ def main():
     (out / "rgb2ir.json").write_text(json.dumps({"x": M[0], "y": M[1], "fitted_on": "train pairs only"}, indent=1))
     print(f"RGB -> thermal map (train pairs): x' = {M[0][0]:.4f} x + {M[0][1]:.1f}, y' = {M[1][0]:.4f} y + {M[1][1]:.1f}", flush=True)
     rows = ["split,name,category,uav,frame,box_w,box_h"]
+    asg = ["dataset,clip,group,split"]
     for s, ps in pairs.items():
         with Pool(a.workers) as pool:
             res = pool.map(work, [(p, src, out, s, M) for p in ps], chunksize=20)
@@ -105,8 +105,21 @@ def main():
         lst = [f"./images/{s}/{p['name']}.png" for p, _ in ok]
         (out / f"{s}.txt").write_text("\n".join(lst) + "\n")
         rows += [f"{s},{p['name']},{p['cat']},{p['uav']},{p['frame']},{r[0]:.1f},{r[1]:.1f}" for p, r in ok]
+        asg += [f"uavcb,{p['name']},{p['cat']}_{p['uav']},{s}" for p, _ in ok]
         print(f"{s}: {len(ok)} of {len(ps)} pairs converted", flush=True)
     (out / "pairs.csv").write_text("\n".join(rows) + "\n")
+    repo = Path(__file__).resolve().parents[1] / "splits" / "official"      # the split as a table in git (small text files)
+    repo.mkdir(parents=True, exist_ok=True)
+    (repo / "assignment.csv").write_text("\n".join(asg) + "\n")
+    (repo / "config.yaml").write_text(
+        "version: official\n"
+        "dataset: uavcb\n"
+        "source: the authors' split (UAV-CB_split.zip in https://github.com/hye999/UAV-CB), 6:2:2\n"
+        "unit: picture; random inside each (category, drone model) block, NOT a split by place or flight\n"
+        "group: category_uav (10 blocks, for reporting only; every block is in train, val and test, so the same places are in all three)\n"
+        f"pictures: train {sum(1 for r in asg[1:] if r.endswith(',train'))}, val {sum(1 for r in asg[1:] if r.endswith(',val'))}, test {sum(1 for r in asg[1:] if r.endswith(',test'))}\n"
+        "rgb_to_thermal_map: fitted on the train pairs only, see <data>/uav-cb/fusion/rgb2ir.json\n"
+        "note: the frame ids were renumbered after hand selection, neighbouring ids are NOT neighbours in time\n")
     (out / "fusion.yaml").write_text(f"# UAV-CB, official split, 4 channels R G B IR, one class\npath: {out}\ntrain: train.txt\nval: val.txt\ntest: test.txt\nchannels: 4\nnames:\n  0: drone\n")
     print("wrote", out)
 

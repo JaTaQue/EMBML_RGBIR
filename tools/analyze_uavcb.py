@@ -1,6 +1,6 @@
 """Where do the UAV-CB models fail? Per-picture hit / IoU on test, grouped by drone size, RGB-IR box gap, background and drone model.
 
-    export EMBML_DATA=~/ias0360/data
+    export EMBML_DATA=<your data folder>   # holds uav-cb/
     python tools/analyze_uavcb.py [--split test]
 
 For every picture the highest-confidence box of each model is compared with the label the model was trained on (IR box for IR and fusion, RGB box for RGB):

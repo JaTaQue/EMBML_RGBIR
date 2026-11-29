@@ -1,58 +1,54 @@
 # tools/
 
-Run from the repo root. Set the data folder once per computer: `export EMBML_DATA=<data folder>`
-(it holds `rgbt-tiny/` and `anti-uav/`; the data itself is not in git).
+Scripts for the UAV-CB work, in the order you use them. Every script has a docstring with its options (`python tools/<name>.py --help`). Set the data folder once per computer:
 
-## Convert (once per computer, from the authors' files)
+```
+export EMBML_DATA=<your data folder>      # holds uav-cb/ (see the README of the repo)
+```
 
-| Tool | Does |
+## 1. Data: authors' files to training pictures (run once)
+
+| Script | What it does | Output |
+|---|---|---|
+| `convert_uavcb.py` | authors' pairs to 4-channel PNG (R, G, B, IR, RGB warped onto the thermal frame with one fixed map fitted on the train pairs) and YOLO labels from the thermal box, class 0 `drone`; official split | `<data>/uav-cb/fusion/{images,labels}`, lists, `fusion.yaml`, `rgb2ir.json`, `pairs.csv`; in git: `splits/official/` |
+| `make_uavcb_variants.py` | the RGB-only and IR-only (3-channel) copies of the same pictures | `<data>/uav-cb/rgb/`, `ir/` |
+| `make_uavcb_rgblabels.py` | labels of the RGB-only model from the RGB boxes (mapped with the same map), so the RGB model is trained on its own boxes | `<data>/uav-cb/rgb_own/` (link the pictures: `cp -al rgb/images rgb_own/images`) |
+| `make_uavcb_metadata.py` | one row per pair: split, background, drone model, box sizes, RGB-IR gap | `metadata/pairs.csv` |
+
+## 2. Models and training
+
+| Script | What it does |
 |---|---|
-| `convert_rgbt.py` | RGBT-Tiny COCO labels to YOLO labels v0, the authors' labels (`yolo_v0/`, `fusion_v0/`) |
-| `convert_antiuav.py` | Anti-UAV videos to JPG frames and YOLO labels: aligns RGB to IR, keeps every 10th frame |
-| `convert_fusion_images.py` | RGB and IR frames to 4-channel PNGs (`--dataset rgbt` or `auav`) |
+| `make_4ch_weights.py` | a pretrained 3-channel YOLO to 4 channels (the IR filter starts as the mean of the RGB filters) |
+| `make_4ch_from_ir.py` | a 4-channel start from a trained IR-only model (RGB filters = 0): it starts as exactly that IR model |
+| `make_midfusion_init.py` | the start of a mid-fusion model from a trained IR-only and a trained RGB-only model (`midfusion.py`) |
+| `midfusion.py` | the mid-fusion model (a second backbone for RGB, fused into the IR path at P3, P4, P5) and its trainer. Pickled models need `tools/` on the python path (every script here has it) |
+| `augment_4ch.py` | training augmentations for 4-channel batches: RGB shift, RGB blanked, brightness and contrast |
+| `train.py` | train with Ultralytics and keep a record of the run (`run_info.yaml`); `--aug-combo "shift=24,drop=0.3,channels=1"`, `--midfusion`. Always set `optimizer=SGD lr0=0.01` explicitly: `optimizer=auto` ignores `lr0` and picks AdamW |
+| `../hpc/train.sbatch` | the same on the TalTech HPC (`sbatch hpc/train.sbatch <yaml> <model> <name> key=value ...`) |
 
-Order: `convert_rgbt.py`, `convert_antiuav.py`, then `convert_fusion_images.py` for each dataset
-(only needed for fusion).
+Example (60 epochs, SGD, RGB shift 24 px, early fusion):
+```
+python tools/train.py --data-yaml $EMBML_DATA/uav-cb/fusion/fusion.yaml --model weights/yolo26n_4ch.pt \
+    --name fusion_uavcb_sgd_sh24_e60_s0 --aug-combo "shift=24" \
+    imgsz=640 batch=16 seed=0 epochs=60 optimizer=SGD lr0=0.01 deterministic=True patience=0 hsv_h=0 hsv_s=0 hsv_v=0
+```
 
-## Model for fusion
+## 3. Evaluation and analysis
 
-| Tool | Does |
+| Script | What it does |
 |---|---|
-| `make_4ch_weights.py` | copies a pretrained 3-channel YOLO model into one whose first layer takes 4 channels (R, G, B, IR) |
+| `eval_coco.py` | COCO AP (pycocotools), AP50, AP75, AP by size, recall at fixed false alarms per picture, parameters, GFLOPs and ms; `--csv results/test_metrics.csv` appends rows. Weights: `best.pt` |
+| `counts_uavcb.py` | TP, FP, FN, precision, recall at a confidence threshold chosen on val (max F1) and applied to test, 3 seeds |
+| `late_fusion_uavcb.py` | late fusion of an IR and an RGB model (the IR model gives the box, the RGB model changes the score); the rule is chosen on val |
+| `analyze_uavcb.py` | hit rate and IoU by drone size, RGB-IR gap, background and drone model; Spearman correlations |
+| `viz_uavcb_test.py`, `viz_early_fusion_errors.py`, `viz_fn_uavcb.py` | figures: metric bars and example detections, pictures that early fusion misses, the missed drones (FN) of one model by cause |
 
-## Share a run
+## 4. Keeping results
 
-| Tool | Does |
+| Script | What it does |
 |---|---|
-| `save_run.py` | adds one row to `results/runs.csv` and copies the run's small record files; `--model` also copies the model into `models/` |
+| `save_run.py` | one row in `results/runs.csv` (val metrics of the last epoch), the run records in `results/<run>/`, optionally the model in `models/` |
+| `common.py` | `data_dir()`: the data folder from `--data` or `EMBML_DATA` |
 
-## Fix labels
-
-| Tool | Does |
-|---|---|
-| `apply_fixes.py` | the authors' labels (v0) plus `annotations/<version>/fixes.csv` gives the labels of that version (`yolo_v1/`, `fusion_v1/`). See `annotations/README.md` |
-
-## Metadata tables
-
-Built from the labels of one version, not in git (see `Metadata/readme.md`). `build_all.py vN` runs the steps in order.
-
-| Tool | Does |
-|---|---|
-| `make_metadata.py` | builds `Metadata/clips.csv` (RGBT-Tiny clips and Anti-UAV videos) from the IR and RGB labels, the RGB pictures or videos (for brightness), `anti-uav/videos.csv` and `Metadata/sessions.csv`; writes the session counts into `sessions.csv`. `--datasets` picks rgbt, auav or both. `--labels vN` picks the RGBT-Tiny label version; `Metadata/info.yaml` records it |
-| `make_boxes_drone.py` | builds `Metadata/boxes_drone.csv`: every drone box of the labels of `--labels vN` (RGBT-Tiny, Anti-UAV kept frames) with its size, IR contrast and clutter or RGB contrast, the track ID and a review status. `box_id` keeps the v0 numbering of `fixes.csv` in every version. Stops if the counts do not match `clips.csv`. Run after `make_metadata.py` |
-| `build_all.py` | `build_all.py vN`: builds the labels of the version if missing, then `make_metadata.py` and `make_boxes_drone.py` for it, stopping at the first failure. `--datasets rgbt auav` adds Anti-UAV (default: rgbt only) |
-
-## Split, build and train
-
-| Tool | Does |
-|---|---|
-| `check_split.py` | checks `splits/<version>/assignment.csv` for leaks and writes `checks.txt` |
-| `build_lists.py` | checks the split, then writes the image lists, the data yaml and `split_info.yaml`. `--labels` picks the label version (default v0) |
-| `train.py` | trains YOLO on a data yaml, checks the channels, writes `run_info.yaml` |
-
-`common.py` holds the shared helper for the data folder.
-
-## Not connected yet
-
-Anti-UAV labels are not versioned: `build_lists.py` takes its frames from `anti-uav/fusion_all.txt`, which
-the old script `antiuav_fusion.py` made (it is not in this repo).
+Scripts for the earlier datasets (RGBT-Tiny, Anti-UAV: conversion, label fixes, sessions, metadata, split building, cross-validation, copy-paste, evaluation of the drone class) are on the branch `legacy-rgbt-tiny-antiuav`.

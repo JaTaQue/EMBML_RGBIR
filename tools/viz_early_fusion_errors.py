@@ -1,6 +1,6 @@
 """Where does early fusion fail? Test pictures that early fusion misses and IR-only finds, with hit rates by RGB-IR box gap, background and drone size.
 
-    export EMBML_DATA=~/ias0360/data
+    export EMBML_DATA=<your data folder>   # holds uav-cb/
     python tools/viz_early_fusion_errors.py [--seed 0]
 
 Models (seed k): early = fusion_uavcb_sgd_sh24_e60_s<k> (4 channels in the first layer), IR = ir_uavcb_sgd_e60_s<k>, mid = midfusion_uavcb_sgd_sh24_e60_s<k>.

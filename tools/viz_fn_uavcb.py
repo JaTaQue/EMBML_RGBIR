@@ -1,6 +1,6 @@
 """Show the missed drones (FN) of one UAV-CB model on test, grouped by why they were missed.
 
-    export EMBML_DATA=~/ias0360/data
+    export EMBML_DATA=<your data folder>   # holds uav-cb/
     python tools/viz_fn_uavcb.py --run midfusion_uavcb_sgd_sh24_e60_s0 --set fusion --thr 0.35
 
 FN at threshold thr = a picture whose drone has no detection with confidence >= thr and IoU >= 0.5. Why:

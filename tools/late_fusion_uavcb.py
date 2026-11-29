@@ -1,6 +1,6 @@
 """Late fusion of an IR-only and an RGB-only UAV-CB model: no training, only the two sets of predictions are combined.
 
-    export EMBML_DATA=~/ias0360/data
+    export EMBML_DATA=<your data folder>   # holds uav-cb/
     python tools/late_fusion_uavcb.py --split val  --ir ir_uavcb_sgd_e60_s0 --rgb rgb_own_uavcb_e30_s0          # choose the rule on val
     python tools/late_fusion_uavcb.py --split test --ir ir_uavcb_sgd_e60_s0 --rgb rgb_own_uavcb_e30_s0 --rule avg0.5   # score the chosen rule once
 

@@ -1,6 +1,6 @@
 """TP, FP, FN, precision and recall of UAV-CB models at one confidence threshold, chosen on val (max F1) and applied to test.
 
-    export EMBML_DATA=~/ias0360/data
+    export EMBML_DATA=<your data folder>   # holds uav-cb/
     python tools/counts_uavcb.py [--seeds 0 1 2]
 
 Models per seed k: IR = ir_uavcb_sgd_e60_s<k>, early = fusion_uavcb_sgd_sh24_e60_s<k>, mid = midfusion_uavcb_sgd_sh24_e60_s<k>.

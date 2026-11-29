@@ -1,0 +1,14 @@
+name: midfusion_uavcb_sgd_sh24_e60_s0
+data_yaml: /gpfs/mariana/smbhome/markkk/data/uav-cb/fusion/fusion.yaml
+model: weights/midfusion_uavcb_s0.pt
+settings: {'workers': 8, 'imgsz': 640, 'batch': 16, 'seed': 0, 'deterministic': True, 'patience': 0, 'save_period': 5, 'hsv_h': 0, 'hsv_s': 0, 'hsv_v': 0, 'optimizer': 'SGD', 'lr0': 0.01, 'epochs': 60}
+aug_channels: False
+aug_rgb_drop: False
+aug_rgb_shift: False
+aug_combo: shift=24
+midfusion: True
+command: tools/train.py --data-yaml /gpfs/mariana/home/markkk/ias0360/data/uav-cb/fusion/fusion.yaml --model weights/midfusion_uavcb_s0.pt --name midfusion_uavcb_sgd_sh24_e60_s0 workers=8 --midfusion --aug-combo shift=24 imgsz=640 batch=16 seed=0 deterministic=True patience=0 save_period=5 hsv_h=0 hsv_s=0 hsv_v=0 optimizer=SGD lr0=0.01 epochs=60
+code_commit: f04b83b07d6136d0eddad7ffcad3aac36c109170
+host: ada1.hpclocal
+slurm_job: 1130352
+started: 2026-11-29T11:25:14

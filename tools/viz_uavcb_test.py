@@ -1,6 +1,6 @@
 """Figures of the UAV-CB test results: (1) metric bars of the three models, (2) test pictures with the ground truth and the predictions.
 
-    export EMBML_DATA=~/ias0360/data
+    export EMBML_DATA=<your data folder>   # holds uav-cb/
     python tools/viz_uavcb_test.py            # reads <data>/uav-cb/eval_test.log (made by tools/eval_coco.py) and runs the three models on test
 
 Writes <data>/uav-cb/results/uavcb_test_metrics.png and uavcb_test_examples.png.
