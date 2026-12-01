@@ -1,0 +1,53 @@
+{
+  "overlap_iou": 0.5,
+  "ground_truth_has_persistent_ids": false,
+  "clips": [
+    {
+      "clip": "V_BIRD_018",
+      "class": "bird",
+      "modality": "rgb",
+      "frames": 304,
+      "labeled_frames": 304,
+      "labeled_boxes": 305,
+      "matched_track_boxes": 284,
+      "matched_box_recall": 0.9311475409836065,
+      "frames_with_matched_track": 284,
+      "confirmed_box_count_by_predicted_class": {
+        "bird": 342
+      },
+      "track_ids_with_any_match": [
+        1,
+        2,
+        6,
+        8,
+        9,
+        11,
+        12,
+        13,
+        19,
+        20,
+        23,
+        26
+      ]
+    },
+    {
+      "clip": "V_AIRPLANE_002",
+      "class": "airplane",
+      "modality": "rgb",
+      "frames": 301,
+      "labeled_frames": 301,
+      "labeled_boxes": 301,
+      "matched_track_boxes": 296,
+      "matched_box_recall": 0.9833887043189369,
+      "frames_with_matched_track": 296,
+      "confirmed_box_count_by_predicted_class": {
+        "airplane": 305
+      },
+      "track_ids_with_any_match": [
+        1,
+        2,
+        3
+      ]
+    }
+  ]
+}
