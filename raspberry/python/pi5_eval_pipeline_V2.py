@@ -1,6 +1,7 @@
 import argparse
 import gc
 import json
+import os
 import subprocess
 import threading
 import time
@@ -180,6 +181,7 @@ def main():
     parser.add_argument("--imgsz", type=int, default=640, help="Inference input size (640, 512, 416)")
     parser.add_argument("--conf", type=float, default=0.20, help="Confidence threshold")
     parser.add_argument("--drone-class-id", type=int, default=4, help="Class ID for drones in your dataset")
+    parser.add_argument("--display", action="store_true", help="Show live video window directly on HDMI monitor")
     parser.add_argument("--stream", action="store_true", help="Enable live MJPEG browser preview on port 5000")
     parser.add_argument("--skip-val", action="store_true", help="Skip mAP/Confusion Matrix validation step")
     parser.add_argument("--out-dir", type=str, default="eval_results", help="Output directory for logs & MOT file")
@@ -187,6 +189,13 @@ def main():
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+
+    # Ensure HDMI desktop display is targeted even if launched from a remote VS Code SSH terminal
+    display_active = args.display
+    if display_active:
+        if not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
+            os.environ["DISPLAY"] = ":0"
+        print(f"[INFO] HDMI Display enabled (DISPLAY={os.environ.get('DISPLAY')}). Press 'q' or ESC on window to stop.")
 
     model_dir = args.model_dir or auto_locate_hailo_model_dir()
     model_path = Path(model_dir)
@@ -202,7 +211,7 @@ def main():
     if args.stream:
         srv = ThreadingHTTPServer(("0.0.0.0", 5000), MJPEGHandler)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
-        print("[INFO] Live stream enabled at http://<RASPBERRY_PI_IP>:5000/")
+        print("[INFO] Live stream enabled at http://localhost:5000/")
 
     # --- STEP A: STREAM + DETECTION + BYTETRACK + SYSTEM LATENCY ---
     cam = CameraSimulator(args.source, dummy_frames=300)
@@ -220,6 +229,7 @@ def main():
     e2e_latencies_ms = []
     pre_ms_list, infer_ms_list, post_ms_list = [], [], []
     frame_idx = 0
+    window_name = "Pi 5 Hailo Detection & ByteTrack"
 
     t_run_start = time.perf_counter()
     while True:
@@ -255,7 +265,7 @@ def main():
                 w, h = x2 - x1, y2 - y1
                 mot_lines.append(f"{frame_idx},{tid},{x1:.2f},{y1:.2f},{w:.2f},{h:.2f},{conf:.4f},-1,-1,-1\n")
 
-        if args.stream:
+        if args.stream or display_active:
             annotated = r.plot()
             fps_now = 1000.0 / max(e2e_ms, 1e-3)
             cv2.putText(
@@ -267,10 +277,22 @@ def main():
                 (0, 255, 0),
                 2,
             )
-            FRAME_BUFFER.update(annotated)
+            if args.stream:
+                FRAME_BUFFER.update(annotated)
+            if display_active:
+                try:
+                    cv2.imshow(window_name, annotated)
+                    if (cv2.waitKey(1) & 0xFF) in (ord("q"), 27):
+                        print("\n[INFO] Stopped early by user.")
+                        break
+                except cv2.error as e:
+                    print(f"\n[WARN] cv2.imshow failed ({e}). Falling back to terminal/stream mode.")
+                    display_active = False
 
     total_elapsed_s = time.perf_counter() - t_run_start
     cam.release()
+    if display_active:
+        cv2.destroyAllWindows()
     sys_metrics = profiler.stop()
 
     mot_file = out_dir / "tracks_mot.txt"
