@@ -55,6 +55,9 @@ Numbers from `results/test_metrics.csv`; the same table with more columns and th
 | IR only | SGD, 60 epochs | 0.592 | 0.916 | 0.880 | 2.53 M | 4.7 |
 | Early fusion | SGD, 60 epochs, RGB shift 24 px | 0.587 | 0.906 | 0.869 | 2.53 M | 4.7 |
 | **Mid fusion** (two backbones) | SGD, 60 epochs, RGB shift 24 px | **0.606** | **0.940** | **0.918** | 4.10 M | 7.6 |
+| **Early fusion + RGB dropout (main model)** | SGD, 60 epochs, RGB shift 24 px, RGB blanked in 30% of pictures | 0.591 | 0.915 | 0.870 | 2.53 M | 4.7 |
+
+**Why the main model is early fusion with RGB dropout, not mid fusion:** on data from other sources (Anti-UAV, 3,490 frames, 18 recordings) plain early fusion collapses at night (AP50 0.75 vs 0.86 for IR only; night with buildings 0.32 vs 0.66) and mid fusion is the worst overall (0.71). With RGB dropout the night result is back at the IR level (0.87) and the model beats IR only by +0.061 AP50 [0.03, 0.10] overall (bootstrap by recording), at no loss on UAV-CB. Known weaknesses: drones below about 12 px are not found (RGBT-Tiny: 3% found), and false alarms on birds, airplanes and helicopters are high (26 to 38% of IR frames at score 0.4). Training with negatives from other datasets did not fix it: it only lowered false alarms on the camera the negatives came from. Model: `models/fusion_uavcb_sgd_sh24_drop03_e60_s0_best.pt`.
 
 Read it with care: one dataset, a random split, a test set scored several times during the work (the recipe was chosen on val; the val advantage of mid fusion over IR-only is only +0.005 AP against +0.014 on test), a mid-fusion control run (IR trained as long) on one seed only. Details, the error analysis and the cost of the runs: `results/README.md`.
 
