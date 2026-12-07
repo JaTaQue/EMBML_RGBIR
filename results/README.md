@@ -1,6 +1,6 @@
 # results/
 
-**This folder holds only the runs of the main model** (early fusion + RGB dropout, `fusion_uavcb_sgd_sh24_drop03_e60_s0..2`). The rows, records and test metrics of all other runs (IR only, RGB only, early / mid / late fusion, s models, control) are on the branch `archive-all-runs`; the comparison table below is built from them.
+**This folder holds only the runs of the main model** (early fusion + RGB dropout, `fusion_uavcb_sgd_sh24_drop03_e60_s0..2`). The rows, records and test metrics of all other runs (IR only, RGB only, early / mid / late fusion, s models, control) are in the git history before commit `fba8ae1` (`git show 4b4ecf9:results/runs.csv`); the comparison table below is built from them.
 
 What the team trained on UAV-CB, one row per run, and the records of those runs. The models that matter (5 to 8 MB each) are in `../models/`.
 
