@@ -1,6 +1,8 @@
 # results/
 
-What the team has trained on UAV-CB, one row per run, and the records of those runs. The models that matter (5 to 8 MB each) are in `../models/`.
+**This folder holds only the runs of the main model** (early fusion + RGB dropout, `fusion_uavcb_sgd_sh24_drop03_e60_s0..2`). The rows, records and test metrics of all other runs (IR only, RGB only, early / mid / late fusion, s models, control) are on the branch `archive-all-runs`; the comparison table below is built from them.
+
+What the team trained on UAV-CB, one row per run, and the records of those runs. The models that matter (5 to 8 MB each) are in `../models/`.
 
 ```
 results/
@@ -8,7 +10,7 @@ results/
   test_metrics.csv   one row per run: COCO AP on the official TEST split, recall at fixed false alarms, parameters, GFLOPs, ms (tools/eval_coco.py --csv)
   <run name>/        run_info.yaml and results.csv (the per-epoch curve) of that run
 models/
-  <run name>_best.pt only the important models: ir_uavcb_sgd_e60_s0, fusion_uavcb_sgd_sh24_e60_s0, midfusion_uavcb_sgd_sh24_e60_s0, rgb_own_uavcb_e30_s0
+  <run name>_best.pt only the important models: the main model fusion_uavcb_sgd_sh24_drop03_e60_s0 and the comparison models ir_uavcb_sgd_e60_s0, fusion_uavcb_sgd_sh24_e60_s0, midfusion_uavcb_sgd_sh24_e60_s0, rgb_own_uavcb_e30_s0
 ```
 
 ## Add a run
