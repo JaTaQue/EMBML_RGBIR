@@ -51,4 +51,4 @@ python tools/train.py --data-yaml $EMBML_DATA/uav-cb/fusion/fusion.yaml --model 
 | `save_run.py` | one row in `results/runs.csv` (val metrics of the last epoch), the run records in `results/<run>/`, optionally the model in `models/` |
 | `common.py` | `data_dir()`: the data folder from `--data` or `EMBML_DATA` |
 
-Scripts for the earlier datasets (RGBT-Tiny, Anti-UAV: conversion, label fixes, sessions, metadata, split building, cross-validation, copy-paste, evaluation of the drone class) are on the branch `legacy-rgbt-tiny-antiuav`.
+Scripts for the earlier datasets (RGBT-Tiny, Anti-UAV: conversion, label fixes, sessions, metadata, split building, cross-validation, copy-paste, evaluation of the drone class) are in the git history, commit `3dbb2b4` (`git checkout 3dbb2b4`).

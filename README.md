@@ -1,7 +1,7 @@
 # EMBML_RGBIR
 
 RGB + IR drone detection on small hardware, on the **UAV-CB** dataset. This page explains the data, split, training and results part of the repo.
-(The earlier work on RGBT-Tiny and Anti-UAV is on the branch `legacy-rgbt-tiny-antiuav`.)
+(The earlier work on RGBT-Tiny and Anti-UAV is in the git history, commit `3dbb2b4` (`git checkout 3dbb2b4`).)
 
 ## What is where
 
