@@ -10,11 +10,9 @@ def gt(base, sset, split, n):
     return [(xc - w / 2) * W, (yc - h / 2) * H, w * W, h * H]
 
 GROUPS = {
- "ir_e30": ("ir", ["ir_uavcb_e30_s0", "ir_uavcb_e30_s1", "ir_uavcb_e30_s2"]),
- "rgb_e30": ("rgb_own", ["rgb_own_uavcb_e30_s0", "rgb_own_uavcb_e30_s1", "rgb_own_uavcb_e30_s2"]),
- "early_e30": ("fusion", ["fusion_uavcb_e30_s0", "fusion_uavcb_e30_s1", "fusion_uavcb_e30_s2"]),
  "ir_sgd": ("ir", [f"ir_uavcb_sgd_e60_s{k}" for k in range(3)]),
  "early_sgd": ("fusion", [f"fusion_uavcb_sgd_sh24_e60_s{k}" for k in range(3)]),
+ "early_drop": ("fusion", [f"fusion_uavcb_sgd_sh24_drop03_e60_s{k}" for k in range(3)]),   # the main model
  "ir_cont": ("ir", ["ir_cont_uavcb_sgd_e60_s0"]),
  "ir_s": ("ir", [f"ir_s_uavcb_sgd_e60_s{k}" for k in range(2)]),
  "early_s": ("fusion", [f"fusion_s_uavcb_sgd_sh24_e60_s{k}" for k in range(2)]),
@@ -22,6 +20,8 @@ GROUPS = {
 base = data_dir(None) / "uav-cb"
 out = {}
 for g, (sset, runs) in GROUPS.items():
+    if not all((Path(__file__).resolve().parents[1] / "runs" / r).is_dir() for r in runs):
+        print(g, "skipped: run folders not in runs/"); continue
     rec, thr = [], []
     for run in runs:
         vn, vp = predict(run, sset, "val", base); vg = {n: gt(base, sset, "val", n) for n in vn}

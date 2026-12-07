@@ -1,7 +1,7 @@
 """Show the missed drones (FN) of one UAV-CB model on test, grouped by why they were missed.
 
     export EMBML_DATA=<your data folder>   # holds uav-cb/
-    python tools/viz_fn_uavcb.py --run midfusion_uavcb_sgd_sh24_e60_s0 --set fusion --thr 0.35
+    python tools/viz_fn_uavcb.py --run fusion_uavcb_sgd_sh24_drop03_e60_s0 --set fusion --thr 0.35   # the main model
 
 FN at threshold thr = a picture whose drone has no detection with confidence >= thr and IoU >= 0.5. Why:
   low conf   : a box on the drone (IoU >= 0.5) exists but its confidence is below thr
@@ -29,7 +29,7 @@ def iou(a, b):
 
 
 def main():
-    ap = argparse.ArgumentParser(); ap.add_argument("--run", required=True); ap.add_argument("--set", default="fusion"); ap.add_argument("--thr", type=float, default=0.35)
+    ap = argparse.ArgumentParser(); ap.add_argument("--run", default="fusion_uavcb_sgd_sh24_drop03_e60_s0"); ap.add_argument("--set", default="fusion"); ap.add_argument("--thr", type=float, default=0.35)
     a = ap.parse_args()
     base = data_dir(None) / "uav-cb"
     model = YOLO(ROOT / "runs" / a.run / "weights" / "best.pt")

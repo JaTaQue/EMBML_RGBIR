@@ -3,7 +3,8 @@
     export EMBML_DATA=<your data folder>   # holds uav-cb/
     python tools/counts_uavcb.py [--seeds 0 1 2]
 
-Models per seed k: IR = ir_uavcb_sgd_e60_s<k>, early = fusion_uavcb_sgd_sh24_e60_s<k>, mid = midfusion_uavcb_sgd_sh24_e60_s<k>.
+Models per seed k: IR = ir_uavcb_sgd_e60_s<k>, early = the MAIN model fusion_uavcb_sgd_sh24_drop03_e60_s<k> (early fusion + RGB dropout; change it with --early-run),
+mid = midfusion_uavcb_sgd_sh24_e60_s<k> (left out when its run folder is not in runs/).
 Every picture has exactly one drone. A detection (confidence >= threshold) is a TP if its IoU with that drone is >= 0.5 and it is the highest-confidence
 such box; every other detection is an FP (wrong place, background, or a second box on the same drone); a drone with no TP is an FN.
 Threshold: the one with the best F1 on val (grid 0.05 to 0.90), then the same threshold on test. Also printed: the fixed threshold 0.25.
@@ -62,9 +63,11 @@ def prf(tp, fp, fn):
 
 
 def main():
-    ap = argparse.ArgumentParser(); ap.add_argument("--seeds", nargs="*", type=int, default=[0, 1, 2]); a = ap.parse_args()
+    ap = argparse.ArgumentParser(); ap.add_argument("--seeds", nargs="*", type=int, default=[0, 1, 2])
+    ap.add_argument("--early-run", default="fusion_uavcb_sgd_sh24_drop03_e60_s%d", help="run name of the early-fusion model, %%d = seed"); a = ap.parse_args()
     base = data_dir(None) / "uav-cb"
-    spec = [("IR only", "ir_uavcb_sgd_e60_s%d", "ir"), ("Early fusion", "fusion_uavcb_sgd_sh24_e60_s%d", "fusion"), ("Mid fusion", "midfusion_uavcb_sgd_sh24_e60_s%d", "fusion")]
+    spec = [("IR only", "ir_uavcb_sgd_e60_s%d", "ir"), ("Early fusion", a.early_run, "fusion"), ("Mid fusion", "midfusion_uavcb_sgd_sh24_e60_s%d", "fusion")]
+    spec = [x for x in spec if all((ROOT / "runs" / (x[1] % s)).is_dir() for s in a.seeds)]   # skip a model whose runs are not here
     rows = {}
     for tag, pat, sset in spec:
         for s in a.seeds:
