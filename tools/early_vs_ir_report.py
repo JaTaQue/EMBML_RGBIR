@@ -2,7 +2,7 @@
 
     export EMBML_DATA=<your data folder>
     python tools/early_vs_ir_report.py [--seeds 0 1 2]
-Models: IR = ir_uavcb_sgd_e60_s<k> (set ir), early = fusion_uavcb_sgd_sh24_e60_s<k> (set fusion). Scored against the thermal label.
+Models: IR = ir_uavcb_sgd_e60_s<k> (set ir), early = the MAIN model fusion_uavcb_sgd_sh24_drop03_e60_s<k> (early fusion + RGB dropout, set fusion; change it with --early-run). Scored against the thermal label.
 Threshold = best F1 on val (grid 0.05 to 0.90), applied to test. TP = highest-confidence box with IoU >= 0.5 with the drone, other boxes = FP,
 no TP = FN (as tools/counts_uavcb.py). FN reasons at the threshold: 'wrong place' (a box >= threshold with IoU 0.1 to 0.5 but none >= 0.5),
 'weak' (a box with IoU >= 0.5 exists but its confidence is below the threshold), 'nothing' (no box near the drone at all).
@@ -20,6 +20,7 @@ from common import data_dir
 
 ROOT = Path(__file__).resolve().parents[1]
 W, H = 640, 512
+EARLY_RUN = "fusion_uavcb_sgd_sh24_drop03_e60_s{}"   # the main model; pr_val.py uses it too
 GRID = np.round(np.arange(0.05, 0.91, 0.05), 2)
 CURVE = np.round(np.concatenate([np.arange(0.01, 0.1, 0.01), np.arange(0.1, 0.96, 0.025)]), 3)
 
@@ -56,10 +57,11 @@ def counts(names, preds, g, thr):
 
 
 def main():
-    ap = argparse.ArgumentParser(); ap.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2]); a = ap.parse_args()
+    ap = argparse.ArgumentParser(); ap.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
+    ap.add_argument("--early-run", default=EARLY_RUN, help="run name of the early-fusion model, {} = seed"); a = ap.parse_args()
     base = data_dir(None) / "uav-cb"
     res = {}
-    for key, tmpl, sset in (("ir", "ir_uavcb_sgd_e60_s{}", "ir"), ("early", "fusion_uavcb_sgd_sh24_e60_s{}", "fusion")):
+    for key, tmpl, sset in (("ir", "ir_uavcb_sgd_e60_s{}", "ir"), ("early", a.early_run, "fusion")):
         curves, cats, reasons, thrs, tots = [], {}, {"wrong place": 0, "weak": 0, "nothing": 0}, [], []
         for k in a.seeds:
             run = tmpl.format(k)

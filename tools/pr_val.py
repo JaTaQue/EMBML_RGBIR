@@ -1,11 +1,11 @@
-"""PR curve and counts of IR only vs early fusion on the VAL set (3 seeds). Writes <data>/uav-cb/results/pr_val.json"""
+"""PR curve and counts of IR only vs the main model (early fusion + RGB dropout) on the VAL set (3 seeds). Writes <data>/uav-cb/results/pr_val.json"""
 import json
 import numpy as np
-from early_vs_ir_report import predict, counts, GRID, CURVE, gt
+from early_vs_ir_report import predict, counts, GRID, CURVE, EARLY_RUN, gt
 from common import data_dir
 base = data_dir(None) / "uav-cb"
 res = {}
-for key, tmpl, sset in (("ir", "ir_uavcb_sgd_e60_s{}", "ir"), ("early", "fusion_uavcb_sgd_sh24_e60_s{}", "fusion")):
+for key, tmpl, sset in (("ir", "ir_uavcb_sgd_e60_s{}", "ir"), ("early", EARLY_RUN, "fusion")):
     curves, tots, thrs = [], [], []
     for k in range(3):
         vn, vp = predict(tmpl.format(k), sset, "val", base); vg = {n: gt(base, "val", n) for n in vn}

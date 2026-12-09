@@ -3,7 +3,7 @@
     export EMBML_DATA=<your data folder>   # holds uav-cb/
     python tools/viz_early_fusion_errors.py [--seed 0]
 
-Models (seed k): early = fusion_uavcb_sgd_sh24_e60_s<k> (4 channels in the first layer), IR = ir_uavcb_sgd_e60_s<k>, mid = midfusion_uavcb_sgd_sh24_e60_s<k>.
+Models (seed k): early = the MAIN model fusion_uavcb_sgd_sh24_drop03_e60_s<k> (4 channels in the first layer, RGB dropout; --early-run changes it), IR = ir_uavcb_sgd_e60_s<k>, mid = midfusion_uavcb_sgd_sh24_e60_s<k>.
 Hit = highest-confidence box has conf >= 0.25 and IoU >= 0.5 with the thermal label. Writes <data>/uav-cb/results/early_fusion_errors.png.
 """
 import argparse
@@ -31,10 +31,11 @@ def iou(a, b):
 
 
 def main():
-    ap = argparse.ArgumentParser(); ap.add_argument("--seed", type=int, default=0); a = ap.parse_args()
+    ap = argparse.ArgumentParser(); ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--early-run", default="fusion_uavcb_sgd_sh24_drop03_e60_s{}", help="run name of the early-fusion model, {} = seed"); a = ap.parse_args()
     base = data_dir(None) / "uav-cb"
     names = [Path(l).stem for l in (base / "rgb_own" / "test.txt").read_text().split()]
-    spec = {"IR only": (f"ir_uavcb_sgd_e60_s{a.seed}", "ir"), "Early fusion": (f"fusion_uavcb_sgd_sh24_e60_s{a.seed}", "fusion"), "Mid fusion": (f"midfusion_uavcb_sgd_sh24_e60_s{a.seed}", "fusion")}
+    spec = {"IR only": (f"ir_uavcb_sgd_e60_s{a.seed}", "ir"), "Early fusion": (a.early_run.format(a.seed), "fusion"), "Mid fusion": (f"midfusion_uavcb_sgd_sh24_e60_s{a.seed}", "fusion")}
     pred = {}
     for t, (run, sset) in spec.items():
         m = YOLO(ROOT / "runs" / run / "weights" / "best.pt"); pred[t] = {}

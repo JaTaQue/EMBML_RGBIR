@@ -19,7 +19,7 @@ from common import data_dir
 
 ROOT = Path(__file__).resolve().parents[1]
 W, H = 640, 512
-MODELS = [("ir_uavcb_e30_s0", "ir", "IR"), ("rgb_own_uavcb_e30_s0", "rgb_own", "RGB"), ("fusion_uavcb_e30_s0", "fusion", "Fusion")]   # seed 0; --seed N swaps the suffix
+MODELS = [("ir_uavcb_sgd_e60_s0", "ir", "IR"), ("rgb_own_uavcb_e30_s0", "rgb_own", "RGB"), ("fusion_uavcb_sgd_sh24_drop03_e60_s0", "fusion", "Fusion")]   # seed 0; --seed N swaps the suffix. Fusion = the main model; RGB = the 30-epoch RGB-only run (there is no 60-epoch one)
 
 
 def box(base, sset, split, n):

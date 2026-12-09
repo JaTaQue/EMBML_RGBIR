@@ -21,5 +21,5 @@ Six pairs (4 train, 2 val) have an RGB box outside the warped frame and are left
 
 ## Fixes
 
-None so far: no label error was found. The older RGBT-Tiny work had a fix system (`annotations/vN/fixes.csv` applied by a script, labels v0 plus fixes = labels vN) for wrong or missing drone boxes; it is on the branch `legacy-rgbt-tiny-antiuav`. If label errors are found in UAV-CB, add them the same way (a small table of corrections, never edit the authors' JSON) and make a new label version.
+None so far: no label error was found. The older RGBT-Tiny work had a fix system (`annotations/vN/fixes.csv` applied by a script, labels v0 plus fixes = labels vN) for wrong or missing drone boxes; it is in the git history, commit `3dbb2b4` (`git checkout 3dbb2b4`). If label errors are found in UAV-CB, add them the same way (a small table of corrections, never edit the authors' JSON) and make a new label version.
 Open checks: how loose the boxes are on 15 to 20 px drones; whether the rare very large boxes (>64 px) are drawn consistently; the pairs where the drone is hardly visible in IR (the 57 false negatives of the mid fusion model, see the README of the repo).
