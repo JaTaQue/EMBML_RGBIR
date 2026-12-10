@@ -668,20 +668,24 @@ def main():
         if args.stream or display_active:
             annotated = rgb_bgr.copy() if use_4ch_hailo else r.plot()
             if use_4ch_hailo:
+                disp_h, disp_w = annotated.shape[:2]
+                ir_h, ir_w = ir_gray.shape[:2] if ir_gray is not None else (512, 640)
+                sx, sy = disp_w / float(ir_w), disp_h / float(ir_h)
                 for (x1, y1, x2, y2), conf, tid in zip(xyxy, confs, ids):
-                    cv2.rectangle(annotated, (int(x1), int(y1)), (int(x2), int(y2)), (0, 255, 0), 2)
+                    dx1, dy1, dx2, dy2 = int(x1 * sx), int(y1 * sy), int(x2 * sx), int(y2 * sy)
+                    cv2.rectangle(annotated, (dx1, dy1), (dx2, dy2), (0, 255, 0), 2)
                     cv2.putText(
                         annotated,
                         f"UAV #{tid} {conf:.2f}",
-                        (int(x1), max(int(y1) - 6, 12)),
+                        (dx1, max(dy1 - 6, 12)),
                         cv2.FONT_HERSHEY_SIMPLEX,
-                        0.55,
+                        0.65,
                         (0, 255, 0),
                         2,
                     )
                 if sample_meta and "gt_xyxy" in sample_meta:
-                    gx1, gy1, gx2, gy2 = [int(v) for v in sample_meta["gt_xyxy"]]
-                    cv2.rectangle(annotated, (gx1, gy1), (gx2, gy2), (255, 0, 0), 1)
+                    gx1, gy1, gx2, gy2 = sample_meta["gt_xyxy"]
+                    cv2.rectangle(annotated, (int(gx1 * sx), int(gy1 * sy)), (int(gx2 * sx), int(gy2 * sy)), (255, 0, 0), 2)
 
             fps_now = 1000.0 / max(e2e_ms, 1e-3)
             cv2.putText(
