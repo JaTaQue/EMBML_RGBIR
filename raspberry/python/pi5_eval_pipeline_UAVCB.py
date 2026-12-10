@@ -1,0 +1,783 @@
+import argparse
+import csv
+import gc
+import json
+import os
+import subprocess
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from socketserver import ThreadingMixIn
+from types import SimpleNamespace
+
+import cv2
+import numpy as np
+import psutil
+import yaml
+from ultralytics import YOLO
+from ultralytics.trackers.byte_tracker import BYTETracker
+
+try:
+    from hailo_platform import (
+        HEF,
+        ConfigureParams,
+        FormatType,
+        HailoStreamInterface,
+        InferVStreams,
+        InputVStreamParams,
+        OutputVStreamParams,
+        VDevice,
+    )
+    HAILO_AVAILABLE = True
+except ImportError:
+    HAILO_AVAILABLE = False
+
+
+# ---------------------------------------------------------------------------
+# 1. SYSTEM TELEMETRY MONITOR (Pi 5 CPU, RAM, SoC Temp)
+# ---------------------------------------------------------------------------
+def get_pi_temp() -> float:
+    try:
+        out = subprocess.check_output(["vcgencmd", "measure_temp"], text=True)
+        return float(out.replace("temp=", "").replace("'C\n", ""))
+    except Exception:
+        return -1.0
+
+
+class ResourceProfiler:
+    def __init__(self, interval: float = 0.1):
+        self.interval = interval
+        self.proc = psutil.Process()
+        self.cpu_samples = []
+        self.ram_samples = []
+        self.temp_samples = []
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+
+    def _loop(self):
+        psutil.cpu_percent(interval=None)
+        while not self._stop.is_set():
+            self.cpu_samples.append(psutil.cpu_percent(interval=self.interval))
+            self.ram_samples.append(self.proc.memory_info().rss / (1024 * 1024))
+            t = get_pi_temp()
+            if t > 0:
+                self.temp_samples.append(t)
+
+    def start(self):
+        self._thread.start()
+
+    def stop(self) -> dict:
+        self._stop.set()
+        self._thread.join()
+        return {
+            "avg_cpu_pct": round(float(np.mean(self.cpu_samples)), 2) if self.cpu_samples else 0.0,
+            "peak_cpu_pct": round(float(np.max(self.cpu_samples)), 2) if self.cpu_samples else 0.0,
+            "avg_ram_mb": round(float(np.mean(self.ram_samples)), 2) if self.ram_samples else 0.0,
+            "peak_ram_mb": round(float(np.max(self.ram_samples)), 2) if self.ram_samples else 0.0,
+            "peak_soc_temp_c": round(float(np.max(self.temp_samples)), 1) if self.temp_samples else -1.0,
+        }
+
+
+# ---------------------------------------------------------------------------
+# 2. CAMERA SIMULATOR (UAV-CB Paired RGB+IR Split Loader, Seq, Video, Dummy)
+# ---------------------------------------------------------------------------
+class CameraSimulator:
+    """Streams paired RGB + Thermal frames from UAV-CB split CSVs, folder/video, or dummy generator."""
+
+    def __init__(
+        self,
+        source: str | None,
+        pairs_csv: str | None = None,
+        assignment_csv: str | None = None,
+        split: str = "test",
+        dummy_frames: int = 300,
+        width: int = 640,
+        height: int = 512,
+    ):
+        self.mode = "dummy"
+        self.image_paths = []
+        self.uavcb_samples = []  # list of dicts: {name, rgb_path, ir_path, gt_xyxy}
+        self.cap = None
+        self.dummy_frames = dummy_frames
+        self.width = width
+        self.height = height
+        self.idx = 0
+
+        if source:
+            p = Path(source)
+            # Case 1: UAV-CB dataset root containing category subfolders (building, cloud, etc.)
+            if p.is_dir() and (p / "building").is_dir() and pairs_csv and Path(pairs_csv).is_file():
+                allowed_clips = None
+                if assignment_csv and Path(assignment_csv).is_file():
+                    allowed_clips = set()
+                    with open(assignment_csv, "r", newline="") as af:
+                        for row in csv.DictReader(af):
+                            if row.get("split", "").strip() == split:
+                                allowed_clips.add(row["clip"].strip())
+
+                with open(pairs_csv, "r", newline="") as pf:
+                    for row in csv.DictReader(pf):
+                        stem = row["name"].strip()
+                        row_split = row.get("split", "").strip()
+                        if allowed_clips is not None:
+                            if stem not in allowed_clips:
+                                continue
+                        elif row_split != split:
+                            continue
+
+                        cat = row["category"].strip()
+                        rgb_name = stem.replace(f"{cat}_", f"{cat}_visible_", 1) + ".jpg"
+                        ir_name = stem.replace(f"{cat}_", f"{cat}_thermal_", 1) + ".jpg"
+                        rgb_path = p / cat / "visible" / rgb_name
+                        ir_path = p / cat / "thermal" / ir_name
+
+                        # Ground-truth box in original pixel coords (use thermal box, fallback to rgb)
+                        xc = float(row["ir_xc"])
+                        yc = float(row["ir_yc"])
+                        bw = float(row["ir_w"])
+                        bh = float(row["ir_h"])
+                        gt_xyxy = [xc - bw / 2.0, yc - bh / 2.0, xc + bw / 2.0, yc + bh / 2.0]
+
+                        if rgb_path.is_file() and ir_path.is_file():
+                            self.uavcb_samples.append(
+                                {
+                                    "name": stem,
+                                    "category": cat,
+                                    "rgb_path": str(rgb_path),
+                                    "ir_path": str(ir_path),
+                                    "gt_xyxy": gt_xyxy,
+                                }
+                            )
+                if self.uavcb_samples:
+                    self.mode = f"uavcb_{split}"
+
+            # Case 2: Single image sequence directory
+            elif p.is_dir():
+                exts = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff"}
+                self.image_paths = sorted([f for f in p.iterdir() if f.suffix.lower() in exts])
+                if self.image_paths:
+                    self.mode = "image_seq"
+
+            # Case 3: Video file
+            elif p.is_file():
+                self.cap = cv2.VideoCapture(str(p))
+                if self.cap.isOpened():
+                    self.mode = "video"
+
+    def __len__(self) -> int:
+        if self.mode.startswith("uavcb_"):
+            return len(self.uavcb_samples)
+        if self.mode == "image_seq":
+            return len(self.image_paths)
+        if self.mode == "video":
+            return int(self.cap.get(cv2.CAP_PROP_FRAME_COUNT)) or self.dummy_frames
+        return self.dummy_frames
+
+    def read(self):
+        """Returns (ok, rgb_bgr, ir_gray, sample_meta)."""
+        if self.mode.startswith("uavcb_"):
+            if self.idx >= len(self.uavcb_samples):
+                return False, None, None, None
+            sample = self.uavcb_samples[self.idx]
+            self.idx += 1
+            rgb_bgr = cv2.imread(sample["rgb_path"], cv2.IMREAD_COLOR)
+            ir_gray = cv2.imread(sample["ir_path"], cv2.IMREAD_GRAYSCALE)
+            if rgb_bgr is None or ir_gray is None:
+                return False, None, None, None
+            return True, rgb_bgr, ir_gray, sample
+
+        if self.mode == "image_seq":
+            if self.idx >= len(self.image_paths):
+                return False, None, None, None
+            frame = cv2.imread(str(self.image_paths[self.idx]))
+            self.idx += 1
+            return frame is not None, frame, None, None
+
+        if self.mode == "video":
+            ret, frame = self.cap.read()
+            self.idx += 1
+            return ret, frame, None, None
+
+        if self.idx >= self.dummy_frames:
+            return False, None, None, None
+        self.idx += 1
+        rgb_bgr = np.random.randint(0, 255, (self.height, self.width, 3), dtype=np.uint8)
+        ir_gray = np.random.randint(0, 255, (self.height, self.width), dtype=np.uint8)
+        return True, rgb_bgr, ir_gray, None
+
+    def release(self):
+        if self.cap is not None:
+            self.cap.release()
+
+
+# ---------------------------------------------------------------------------
+# 3. NATIVE HAILO-8 4-CHANNEL FUSION DETECTOR (for [640, 640, 4] HEF)
+# ---------------------------------------------------------------------------
+class Hailo4ChFusionRunner:
+    def __init__(self, hef_path: Path, imgsz: int = 640, conf: float = 0.20, iou_thr: float = 0.45):
+        if not HAILO_AVAILABLE:
+            raise RuntimeError("hailo_platform is not installed in this Python environment.")
+        self.imgsz = imgsz
+        self.conf = conf
+        self.iou_thr = iou_thr
+
+        tracker_args = SimpleNamespace(
+            track_high_thresh=max(conf, 0.25),
+            track_low_thresh=0.1,
+            new_track_thresh=max(conf, 0.25),
+            track_buffer=30,
+            match_thresh=0.8,
+            fuse_score=True,
+            frame_rate=15,
+        )
+        self.tracker = BYTETracker(tracker_args)
+
+        self.hef = HEF(str(hef_path))
+        self.target = VDevice()
+        cfg_params = ConfigureParams.create_from_hef(self.hef, interface=HailoStreamInterface.PCIe)
+        self.network_groups = self.target.configure(self.hef, cfg_params)
+        self.network_group = self.network_groups[0]
+        self.ng_params = self.network_group.create_params()
+
+        self.in_info = self.hef.get_input_vstream_infos()[0]
+        self.in_name = self.in_info.name
+        self.out_infos = self.hef.get_output_vstream_infos()
+
+        self.in_params = InputVStreamParams.make_from_network_group(
+            self.network_group, quantized=True, format_type=FormatType.UINT8
+        )
+        # Request FLOAT32 so HailoRT automatically dequantizes uint8/uint16 logits & DFL bins
+        self.out_params = OutputVStreamParams.make_from_network_group(
+            self.network_group, quantized=False, format_type=FormatType.FLOAT32
+        )
+
+        self.ng_ctx = self.network_group.activate(self.ng_params)
+        self.ng_ctx.__enter__()
+        self.infer_ctx = InferVStreams(self.network_group, self.in_params, self.out_params)
+        self.infer_pipeline = self.infer_ctx.__enter__()
+
+    @staticmethod
+    def _sigmoid(x: np.ndarray) -> np.ndarray:
+        return 1.0 / (1.0 + np.exp(-np.clip(x, -50.0, 50.0)))
+
+    @staticmethod
+    def _softmax(x: np.ndarray, axis: int = -1) -> np.ndarray:
+        e = np.exp(x - np.max(x, axis=axis, keepdims=True))
+        return e / np.sum(e, axis=axis, keepdims=True)
+
+    def _decode_raw_heads(self, raw_dict: dict, orig_w: int, orig_h: int):
+        # Group outputs by spatial grid size (80, 40, 20)
+        by_grid = {}
+        for name, arr in raw_dict.items():
+            a = np.asarray(arr[0], dtype=np.float32)  # (H, W, C)
+            gh, gw, gc = a.shape
+            by_grid.setdefault((gh, gw), {})[gc] = a
+
+        all_boxes = []
+        all_scores = []
+
+        for (gh, gw), ch_map in sorted(by_grid.items(), key=lambda x: -x[0][0]):
+            stride_x = orig_w / float(gw)
+            stride_y = orig_h / float(gh)
+
+            cls_map = ch_map.get(1)
+            box_map = ch_map.get(64) if 64 in ch_map else ch_map.get(4)
+            if cls_map is None or box_map is None:
+                continue
+
+            probs = self._sigmoid(cls_map[..., 0])  # (gh, gw)
+            ys, xs = np.where(probs >= self.conf)
+            if len(xs) == 0:
+                continue
+
+            sel_scores = probs[ys, xs]
+            sel_box = box_map[ys, xs]  # (N, 64) or (N, 4)
+
+            if sel_box.shape[-1] == 64:
+                # DFL distribution over 16 bins per side (l, t, r, b)
+                dfl = self._softmax(sel_box.reshape(-1, 4, 16), axis=-1)
+                bins = np.arange(16, dtype=np.float32)
+                ltrb = np.sum(dfl * bins, axis=-1)  # (N, 4)
+            else:
+                ltrb = sel_box  # direct (l, t, r, b)
+
+            cx = xs.astype(np.float32) + 0.5
+            cy = ys.astype(np.float32) + 0.5
+            x1 = np.clip((cx - ltrb[:, 0]) * stride_x, 0, orig_w)
+            y1 = np.clip((cy - ltrb[:, 1]) * stride_y, 0, orig_h)
+            x2 = np.clip((cx + ltrb[:, 2]) * stride_x, 0, orig_w)
+            y2 = np.clip((cy + ltrb[:, 3]) * stride_y, 0, orig_h)
+
+            for i in range(len(sel_scores)):
+                w_box = float(x2[i] - x1[i])
+                h_box = float(y2[i] - y1[i])
+                if w_box > 1.0 and h_box > 1.0:
+                    all_boxes.append([float(x1[i]), float(y1[i]), w_box, h_box])
+                    all_scores.append(float(sel_scores[i]))
+
+        if not all_boxes:
+            return np.empty((0, 4), dtype=np.float32), np.empty((0,), dtype=np.float32)
+
+        indices = cv2.dnn.NMSBoxes(all_boxes, all_scores, self.conf, self.iou_thr)
+        if len(indices) == 0:
+            return np.empty((0, 4), dtype=np.float32), np.empty((0,), dtype=np.float32)
+
+        idx_flat = np.array(indices).flatten()
+        xyxy = np.array(
+            [
+                [
+                    all_boxes[i][0],
+                    all_boxes[i][1],
+                    all_boxes[i][0] + all_boxes[i][2],
+                    all_boxes[i][1] + all_boxes[i][3],
+                ]
+                for i in idx_flat
+            ],
+            dtype=np.float32,
+        )
+        scores = np.array([all_scores[i] for i in idx_flat], dtype=np.float32)
+        return xyxy, scores
+
+    def infer_and_track(self, rgb_bgr: np.ndarray, ir_gray: np.ndarray | None, persist: bool = True):
+        if ir_gray is None:
+            ir_gray = cv2.cvtColor(rgb_bgr, cv2.COLOR_BGR2GRAY)
+        # Decode boxes in thermal image space (640x512) to match pairs.csv ir_xc/ir_yc ground truth
+        orig_h, orig_w = ir_gray.shape[:2]
+
+        t_pre0 = time.perf_counter()
+        rgb = cv2.cvtColor(rgb_bgr, cv2.COLOR_BGR2RGB)
+        rgb_resized = cv2.resize(rgb, (self.imgsz, self.imgsz))
+        ir_resized = cv2.resize(ir_gray, (self.imgsz, self.imgsz))[..., None]
+        tensor_4ch = np.ascontiguousarray(np.concatenate([rgb_resized, ir_resized], axis=-1), dtype=np.uint8)
+        batch_input = np.expand_dims(tensor_4ch, axis=0)
+        pre_ms = (time.perf_counter() - t_pre0) * 1000.0
+
+        t_inf0 = time.perf_counter()
+        raw_out = self.infer_pipeline.infer({self.in_name: batch_input})
+        infer_ms = (time.perf_counter() - t_inf0) * 1000.0
+
+        t_post0 = time.perf_counter()
+        boxes_xyxy, scores = self._decode_raw_heads(raw_out, orig_w, orig_h)
+        clss = np.zeros(len(boxes_xyxy), dtype=np.float32)
+
+        track_ids = np.full(len(boxes_xyxy), -1, dtype=int)
+        if persist and len(boxes_xyxy) > 0:
+            dets_obj = SimpleNamespace(
+                xyxy=boxes_xyxy,
+                conf=scores,
+                cls=clss,
+                xywh=np.column_stack(
+                    [
+                        (boxes_xyxy[:, 0] + boxes_xyxy[:, 2]) / 2.0,
+                        (boxes_xyxy[:, 1] + boxes_xyxy[:, 3]) / 2.0,
+                        boxes_xyxy[:, 2] - boxes_xyxy[:, 0],
+                        boxes_xyxy[:, 3] - boxes_xyxy[:, 1],
+                    ]
+                ),
+            )
+            tracks = self.tracker.update(dets_obj, rgb_bgr)
+            if len(tracks) > 0:
+                boxes_xyxy = tracks[:, :4].astype(np.float32)
+                track_ids = tracks[:, 4].astype(int)
+                scores = tracks[:, 5].astype(np.float32)
+
+        post_ms = (time.perf_counter() - t_post0) * 1000.0
+        return boxes_xyxy, scores, track_ids, {"preprocess": pre_ms, "inference": infer_ms, "postprocess": post_ms}
+
+    def close(self):
+        try:
+            self.infer_ctx.__exit__(None, None, None)
+            self.ng_ctx.__exit__(None, None, None)
+            self.target.release()
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# 4. TEST-SET DETECTION METRICS (IoU, Precision, Recall, AP50, AP50:95)
+# ---------------------------------------------------------------------------
+def box_iou(box_a: np.ndarray, box_b: np.ndarray) -> float:
+    x1 = max(box_a[0], box_b[0])
+    y1 = max(box_a[1], box_b[1])
+    x2 = min(box_a[2], box_b[2])
+    y2 = min(box_a[3], box_b[3])
+    inter = max(0.0, x2 - x1) * max(0.0, y2 - y1)
+    area_a = max(0.0, box_a[2] - box_a[0]) * max(0.0, box_a[3] - box_a[1])
+    area_b = max(0.0, box_b[2] - box_b[0]) * max(0.0, box_b[3] - box_b[1])
+    union = area_a + area_b - inter
+    return inter / union if union > 0 else 0.0
+
+
+def compute_uavcb_detection_metrics(predictions: list, ground_truths: list) -> dict:
+    """Computes single-class Precision, Recall, F1, AP@50, and AP@50:95 across test frames."""
+    if not ground_truths:
+        return {}
+    iou_thresholds = np.linspace(0.50, 0.95, 10)
+    aps = []
+    p50 = r50 = f1_50 = 0.0
+    tp50_total = fp50_total = fn50_total = 0
+
+    preds_sorted = sorted(predictions, key=lambda x: x["score"], reverse=True)
+    num_gt = len(ground_truths)
+
+    for t_idx, iou_thr in enumerate(iou_thresholds):
+        matched_gt = set()
+        tp = np.zeros(len(preds_sorted), dtype=np.float32)
+        fp = np.zeros(len(preds_sorted), dtype=np.float32)
+
+        for i, pred in enumerate(preds_sorted):
+            best_iou = 0.0
+            best_gt_idx = -1
+            for g_idx, gt in enumerate(ground_truths):
+                if gt["frame_idx"] != pred["frame_idx"] or g_idx in matched_gt:
+                    continue
+                iou = box_iou(pred["box"], gt["box"])
+                if iou > best_iou:
+                    best_iou = iou
+                    best_gt_idx = g_idx
+            if best_iou >= iou_thr and best_gt_idx >= 0:
+                tp[i] = 1.0
+                matched_gt.add(best_gt_idx)
+            else:
+                fp[i] = 1.0
+
+        cum_tp = np.cumsum(tp)
+        cum_fp = np.cumsum(fp)
+        recalls = cum_tp / max(num_gt, 1)
+        precisions = cum_tp / np.maximum(cum_tp + cum_fp, 1e-9)
+
+        # 101-point COCO-style AP interpolation
+        mrec = np.concatenate(([0.0], recalls, [1.0]))
+        mpre = np.concatenate(([1.0], precisions, [0.0]))
+        for j in range(len(mpre) - 1, 0, -1):
+            mpre[j - 1] = max(mpre[j - 1], mpre[j])
+        ap = float(np.mean([mpre[np.searchsorted(mrec, r)] for r in np.linspace(0.0, 1.0, 101)]))
+        aps.append(ap)
+
+        if t_idx == 0:
+            tp50_total = int(cum_tp[-1]) if len(cum_tp) else 0
+            fp50_total = int(cum_fp[-1]) if len(cum_fp) else 0
+            fn50_total = num_gt - tp50_total
+            p50 = tp50_total / max(tp50_total + fp50_total, 1)
+            r50 = tp50_total / max(num_gt, 1)
+            f1_50 = 2 * p50 * r50 / max(p50 + r50, 1e-9)
+
+    return {
+        "test_gt_boxes": num_gt,
+        "test_TP_at_50": tp50_total,
+        "test_FP_at_50": fp50_total,
+        "test_FN_at_50": fn50_total,
+        "drone_precision": round(float(p50), 4),
+        "drone_recall": round(float(r50), 4),
+        "drone_f1_score": round(float(f1_50), 4),
+        "drone_mAP50": round(float(aps[0]), 4),
+        "drone_mAP50_95": round(float(np.mean(aps)), 4),
+    }
+
+
+# ---------------------------------------------------------------------------
+# 5. OPTIONAL ZERO-FLASK MJPEG STREAM SERVER (http://<PI_IP>:5000)
+# ---------------------------------------------------------------------------
+class LiveFrameBuffer:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.jpeg_bytes = None
+
+    def update(self, bgr_frame: np.ndarray):
+        ok, buf = cv2.imencode(".jpg", bgr_frame, [cv2.IMWRITE_JPEG_QUALITY, 80])
+        if ok:
+            with self.lock:
+                self.jpeg_bytes = buf.tobytes()
+
+
+FRAME_BUFFER = LiveFrameBuffer()
+
+
+class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
+    daemon_threads = True
+
+
+class MJPEGHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+        self.end_headers()
+        try:
+            while True:
+                with FRAME_BUFFER.lock:
+                    data = FRAME_BUFFER.jpeg_bytes
+                if data is not None:
+                    self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + data + b"\r\n")
+                time.sleep(0.03)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def log_message(self, format, *args):
+        return
+
+
+# ---------------------------------------------------------------------------
+# 6. MAIN EVALUATION & TRACKING PIPELINE
+# ---------------------------------------------------------------------------
+def auto_locate_hailo_model_dir() -> str:
+    search_root = Path(__file__).resolve().parents[2]  # EMBML_RGBIR
+    for hef in search_root.rglob("*.hef"):
+        if (hef.parent / "metadata.yaml").is_file():
+            return str(hef.parent)
+    raise FileNotFoundError(f"Could not find a folder with both *.hef and metadata.yaml under {search_root}")
+
+
+def main():
+    repo_root = Path(__file__).resolve().parents[2]
+    default_uavcb_root = repo_root.parent / "uav-cb"
+    default_pairs_csv = repo_root / "metadata" / "pairs.csv"
+    default_assign_csv = repo_root / "splits" / "official" / "assignment.csv"
+
+    parser = argparse.ArgumentParser(description="Raspberry Pi 5 Hailo-8 RGB-IR Fusion & Single-Modality Evaluator")
+    parser.add_argument("--model-dir", type=str, default=None, help="Path to *_hailo_model folder or .pt/.onnx model")
+    parser.add_argument("--source", type=str, default=str(default_uavcb_root), help="UAV-CB root, sequence folder, or .mp4")
+    parser.add_argument("--pairs-csv", type=str, default=str(default_pairs_csv), help="Path to metadata/pairs.csv")
+    parser.add_argument("--assignment-csv", type=str, default=str(default_assign_csv), help="Path to assignment.csv")
+    parser.add_argument("--split", type=str, default="test", choices=["train", "val", "test"], help="UAV-CB split")
+    parser.add_argument("--data-yaml", type=str, default=None, help="Optional dataset.yaml for 3-channel YOLO validation")
+    parser.add_argument("--tracker", type=str, default="bytetrack.yaml", help="bytetrack.yaml or botsort.yaml")
+    parser.add_argument("--imgsz", type=int, default=640, help="Inference input size (640, 512, 416)")
+    parser.add_argument("--conf", type=float, default=0.20, help="Confidence threshold")
+    parser.add_argument("--drone-class-id", type=int, default=0, help="Class ID for drones (0 for UAV-CB)")
+    parser.add_argument("--display", action="store_true", help="Show live video window directly on HDMI monitor")
+    parser.add_argument("--stream", action="store_true", help="Enable live MJPEG browser preview on port 5000")
+    parser.add_argument("--skip-val", action="store_true", help="Skip mAP/Precision/Recall validation step")
+    parser.add_argument("--out-dir", type=str, default="eval_results_fusion_test", help="Output directory")
+    args = parser.parse_args()
+
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    display_active = args.display
+    if display_active:
+        if not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
+            os.environ["DISPLAY"] = ":0"
+        print(f"[INFO] HDMI Display enabled (DISPLAY={os.environ.get('DISPLAY')}). Press 'q' or ESC on window to stop.")
+
+    model_dir = args.model_dir or auto_locate_hailo_model_dir()
+    model_path = Path(model_dir)
+    channels = 3
+    if model_path.is_dir():
+        hef_file = next(model_path.glob("*.hef"))
+        model_size_mb = round(hef_file.stat().st_size / (1024 * 1024), 2)
+        meta_file = model_path / "metadata.yaml"
+        if meta_file.is_file():
+            meta = yaml.safe_load(meta_file.read_text()) or {}
+            channels = int(meta.get("channels", 3))
+    else:
+        hef_file = model_path
+        model_size_mb = round(model_path.stat().st_size / (1024 * 1024), 2)
+
+    use_4ch_hailo = channels == 4 and hef_file.suffix.lower() == ".hef"
+    print(f"[INFO] Loading Model: {model_dir} ({model_size_mb} MB | channels={channels})")
+
+    if use_4ch_hailo:
+        fusion_runner = Hailo4ChFusionRunner(hef_file, imgsz=args.imgsz, conf=args.conf)
+        model = None
+    else:
+        fusion_runner = None
+        model = YOLO(model_dir, task="detect")
+
+    if args.stream:
+        srv = ThreadingHTTPServer(("0.0.0.0", 5000), MJPEGHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        print("[INFO] Live stream enabled at http://localhost:5000/")
+
+    cam = CameraSimulator(
+        args.source,
+        pairs_csv=args.pairs_csv,
+        assignment_csv=args.assignment_csv,
+        split=args.split,
+        dummy_frames=300,
+    )
+    print(f"[INFO] Camera Simulator Mode: {cam.mode} ({len(cam)} frames)")
+
+    # Warmup
+    warmup_rgb = np.zeros((512, 640, 3), dtype=np.uint8)
+    warmup_ir = np.zeros((512, 640), dtype=np.uint8)
+    for _ in range(15):
+        if use_4ch_hailo:
+            fusion_runner.infer_and_track(warmup_rgb, warmup_ir, persist=False)
+        else:
+            model.track(warmup_rgb, imgsz=args.imgsz, conf=args.conf, persist=False, tracker=args.tracker, verbose=False)
+
+    profiler = ResourceProfiler(interval=0.1)
+    profiler.start()
+
+    mot_lines = []
+    all_preds = []
+    all_gts = []
+    e2e_latencies_ms = []
+    pre_ms_list, infer_ms_list, post_ms_list = [], [], []
+    frame_idx = 0
+    window_name = "Pi 5 Hailo-8 RGB-IR Fusion Evaluation"
+
+    t_run_start = time.perf_counter()
+    try:
+      while True:
+        ret, rgb_bgr, ir_gray, sample_meta = cam.read()
+        if not ret:
+            break
+        frame_idx += 1
+
+        if sample_meta and "gt_xyxy" in sample_meta:
+            all_gts.append({"frame_idx": frame_idx, "box": np.array(sample_meta["gt_xyxy"], dtype=np.float32)})
+
+        t0 = time.perf_counter()
+        if use_4ch_hailo:
+            xyxy, confs, ids, speed = fusion_runner.infer_and_track(rgb_bgr, ir_gray, persist=not cam.mode.startswith("uavcb_"))
+            e2e_ms = (time.perf_counter() - t0) * 1000.0
+            pre_ms_list.append(speed["preprocess"])
+            infer_ms_list.append(speed["inference"])
+            post_ms_list.append(speed["postprocess"])
+        else:
+            results = model.track(
+                rgb_bgr,
+                imgsz=args.imgsz,
+                conf=args.conf,
+                persist=True,
+                tracker=args.tracker,
+                verbose=False,
+            )
+            e2e_ms = (time.perf_counter() - t0) * 1000.0
+            r = results[0]
+            if hasattr(r, "speed") and r.speed:
+                pre_ms_list.append(r.speed.get("preprocess", 0.0))
+                infer_ms_list.append(r.speed.get("inference", 0.0))
+                post_ms_list.append(r.speed.get("postprocess", 0.0))
+            if r.boxes is not None and len(r.boxes) > 0:
+                xyxy = r.boxes.xyxy.cpu().numpy()
+                confs = r.boxes.conf.cpu().numpy()
+                ids = r.boxes.id.int().cpu().numpy() if r.boxes.id is not None else np.full(len(xyxy), -1)
+            else:
+                xyxy, confs, ids = np.empty((0, 4)), np.empty((0,)), np.empty((0,), dtype=int)
+
+        e2e_latencies_ms.append(e2e_ms)
+
+        for (x1, y1, x2, y2), conf, tid in zip(xyxy, confs, ids):
+            w, h = x2 - x1, y2 - y1
+            mot_lines.append(f"{frame_idx},{tid},{x1:.2f},{y1:.2f},{w:.2f},{h:.2f},{conf:.4f},-1,-1,-1\n")
+            all_preds.append({"frame_idx": frame_idx, "box": np.array([x1, y1, x2, y2], dtype=np.float32), "score": float(conf)})
+
+        if args.stream or display_active:
+            annotated = rgb_bgr.copy() if use_4ch_hailo else r.plot()
+            if use_4ch_hailo:
+                for (x1, y1, x2, y2), conf, tid in zip(xyxy, confs, ids):
+                    cv2.rectangle(annotated, (int(x1), int(y1)), (int(x2), int(y2)), (0, 255, 0), 2)
+                    cv2.putText(
+                        annotated,
+                        f"UAV #{tid} {conf:.2f}",
+                        (int(x1), max(int(y1) - 6, 12)),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.55,
+                        (0, 255, 0),
+                        2,
+                    )
+                if sample_meta and "gt_xyxy" in sample_meta:
+                    gx1, gy1, gx2, gy2 = [int(v) for v in sample_meta["gt_xyxy"]]
+                    cv2.rectangle(annotated, (gx1, gy1), (gx2, gy2), (255, 0, 0), 1)
+
+            fps_now = 1000.0 / max(e2e_ms, 1e-3)
+            cv2.putText(
+                annotated,
+                f"Fusion-4Ch | {fps_now:.1f} FPS ({e2e_ms:.1f} ms) | {frame_idx}/{len(cam)}",
+                (10, 28),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.60,
+                (0, 255, 0),
+                2,
+            )
+            if args.stream:
+                FRAME_BUFFER.update(annotated)
+            if display_active:
+                try:
+                    cv2.imshow(window_name, annotated)
+                    if (cv2.waitKey(1) & 0xFF) in (ord("q"), 27):
+                        print("\n[INFO] Stopped early by user.")
+                        break
+                except cv2.error as e:
+                    print(f"\n[WARN] cv2.imshow failed ({e}). Falling back to terminal/stream mode.")
+                    display_active = False
+
+    finally:
+      total_elapsed_s = time.perf_counter() - t_run_start
+      cam.release()
+      if fusion_runner is not None:
+          fusion_runner.close()
+    if display_active:
+        cv2.destroyAllWindows()
+    sys_metrics = profiler.stop()
+
+    mot_file = out_dir / "tracks_mot.txt"
+    mot_file.write_text("".join(mot_lines))
+
+    e2e_fps = frame_idx / max(total_elapsed_s, 1e-6)
+    summary = {
+        "model_dir": model_dir,
+        "model_size_mb": model_size_mb,
+        "input_channels": channels,
+        "source_mode": cam.mode,
+        "frames_processed": frame_idx,
+        "target_source_fps": 15.0,
+        "meets_15fps_realtime": bool(e2e_fps >= 15.0),
+        "e2e_fps": round(e2e_fps, 2),
+        "e2e_mean_ms": round(float(np.mean(e2e_latencies_ms)), 2) if e2e_latencies_ms else 0.0,
+        "e2e_p95_ms": round(float(np.percentile(e2e_latencies_ms, 95)), 2) if e2e_latencies_ms else 0.0,
+        "stage_preprocess_ms": round(float(np.mean(pre_ms_list)), 2) if pre_ms_list else 0.0,
+        "stage_infer_ms": round(float(np.mean(infer_ms_list)), 2) if infer_ms_list else 0.0,
+        "stage_post_track_ms": round(float(np.mean(post_ms_list)), 2) if post_ms_list else 0.0,
+        **sys_metrics,
+        "mot_tracks_file": str(mot_file),
+    }
+
+    # --- STEP B: TEST-SET DETECTION ACCURACY ---
+    if not args.skip_val:
+        if all_gts:
+            det_metrics = compute_uavcb_detection_metrics(all_preds, all_gts)
+            summary.update(det_metrics)
+        elif args.data_yaml and model is not None:
+            try:
+                model.predictor.model.backend.stack.close()
+            except Exception:
+                pass
+            del model
+            gc.collect()
+
+            print(f"\n[INFO] Running Accuracy & Confusion Matrix Validation against: {args.data_yaml}")
+            val_model = YOLO(model_dir, task="detect")
+            metrics = val_model.val(
+                data=args.data_yaml,
+                imgsz=args.imgsz,
+                conf=args.conf,
+                batch=1,
+                plots=True,
+                project=str(out_dir),
+                name="val_plots",
+                exist_ok=True,
+            )
+            summary["all_classes_mAP50"] = round(float(metrics.box.map50), 4)
+            summary["all_classes_mAP50_95"] = round(float(metrics.box.map), 4)
+            summary["all_classes_precision"] = round(float(metrics.box.mp), 4)
+            summary["all_classes_recall"] = round(float(metrics.box.mr), 4)
+
+    report_path = out_dir / "pi5_benchmark_report.json"
+    report_path.write_text(json.dumps(summary, indent=2))
+
+    print("\n" + "=" * 68)
+    print("RASPBERRY PI 5 (8GB) PERFORMANCE & TEST-SET ACCURACY SUMMARY")
+    print("=" * 68)
+    for k, v in summary.items():
+        if k != "confusion_matrix_raw":
+            print(f"  {k:<26}: {v}")
+    print("=" * 68)
+    print(f"[INFO] Full JSON report saved to: {report_path}")
+
+
+if __name__ == "__main__":
+    main()
