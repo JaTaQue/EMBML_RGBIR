@@ -1,0 +1,10 @@
+description: YOLO26n 4-Channel RGB-IR Fusion UAV-CB
+author: Jaime
+task: detect
+batch: 1
+imgsz:
+- 640
+- 640
+channels: 4
+names:
+  0: UAV
