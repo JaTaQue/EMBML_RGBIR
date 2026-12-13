@@ -214,6 +214,40 @@ class CameraSimulator:
 # ---------------------------------------------------------------------------
 # 3. NATIVE HAILO-8 4-CHANNEL FUSION DETECTOR (for [640, 640, 4] HEF)
 # ---------------------------------------------------------------------------
+class TrackerDetections:
+    """Minimal subscriptable detection container compatible with Ultralytics BYTETracker.update()."""
+
+    def __init__(self, xyxy: np.ndarray, conf: np.ndarray, cls: np.ndarray, xywh: np.ndarray | None = None):
+        self.xyxy = np.asarray(xyxy, dtype=np.float32).reshape(-1, 4)
+        self.conf = np.asarray(conf, dtype=np.float32).reshape(-1)
+        self.cls = np.asarray(cls, dtype=np.float32).reshape(-1)
+        if xywh is None:
+            if len(self.xyxy) > 0:
+                self.xywh = np.column_stack(
+                    [
+                        (self.xyxy[:, 0] + self.xyxy[:, 2]) / 2.0,
+                        (self.xyxy[:, 1] + self.xyxy[:, 3]) / 2.0,
+                        self.xyxy[:, 2] - self.xyxy[:, 0],
+                        self.xyxy[:, 3] - self.xyxy[:, 1],
+                    ]
+                ).astype(np.float32)
+            else:
+                self.xywh = np.empty((0, 4), dtype=np.float32)
+        else:
+            self.xywh = np.asarray(xywh, dtype=np.float32).reshape(-1, 4)
+
+    def __len__(self) -> int:
+        return len(self.conf)
+
+    def __getitem__(self, idx):
+        return TrackerDetections(
+            self.xyxy[idx],
+            self.conf[idx],
+            self.cls[idx],
+            self.xywh[idx],
+        )
+
+
 class Hailo4ChFusionRunner:
     def __init__(self, hef_path: Path, imgsz: int = 640, conf: float = 0.20, iou_thr: float = 0.45):
         if not HAILO_AVAILABLE:
@@ -362,25 +396,16 @@ class Hailo4ChFusionRunner:
         clss = np.zeros(len(boxes_xyxy), dtype=np.float32)
 
         track_ids = np.full(len(boxes_xyxy), -1, dtype=int)
-        if persist and len(boxes_xyxy) > 0:
-            dets_obj = SimpleNamespace(
-                xyxy=boxes_xyxy,
-                conf=scores,
-                cls=clss,
-                xywh=np.column_stack(
-                    [
-                        (boxes_xyxy[:, 0] + boxes_xyxy[:, 2]) / 2.0,
-                        (boxes_xyxy[:, 1] + boxes_xyxy[:, 3]) / 2.0,
-                        boxes_xyxy[:, 2] - boxes_xyxy[:, 0],
-                        boxes_xyxy[:, 3] - boxes_xyxy[:, 1],
-                    ]
-                ),
-            )
+        if persist:
+            dets_obj = TrackerDetections(xyxy=boxes_xyxy, conf=scores, cls=clss)
             tracks = self.tracker.update(dets_obj, rgb_bgr)
             if len(tracks) > 0:
                 boxes_xyxy = tracks[:, :4].astype(np.float32)
                 track_ids = tracks[:, 4].astype(int)
                 scores = tracks[:, 5].astype(np.float32)
+            elif len(boxes_xyxy) > 0:
+                # Tracker may still be warming up (unconfirmed) on frame 1; keep raw detections visible
+                track_ids = np.full(len(boxes_xyxy), -1, dtype=int)
 
         post_ms = (time.perf_counter() - t_post0) * 1000.0
         return boxes_xyxy, scores, track_ids, {"preprocess": pre_ms, "inference": infer_ms, "postprocess": post_ms}

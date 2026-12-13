@@ -22,6 +22,7 @@ import math
 import sys
 import threading
 import time
+import traceback
 from collections import deque
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -691,6 +692,7 @@ class DemoEngine:
         last_advance_t = 0.0
 
         while not self._stop.is_set():
+          try:
             with self.lock:
                 mode = self.mode
                 playing = self.playing
@@ -924,6 +926,9 @@ class DemoEngine:
                     sleep_s = (1.0 / video_fps) - dt
                     if sleep_s > 0:
                         time.sleep(sleep_s)
+          except Exception:
+            traceback.print_exc()
+            time.sleep(0.2)
 
     def close(self):
         self._stop.set()
