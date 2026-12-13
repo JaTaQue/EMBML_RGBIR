@@ -19,6 +19,18 @@ from ultralytics import YOLO
 from ultralytics.trackers.byte_tracker import BYTETracker
 
 try:
+    import onnxruntime as ort
+    ORT_AVAILABLE = True
+except ImportError:
+    ORT_AVAILABLE = False
+
+try:
+    import torch
+    TORCH_AVAILABLE = True
+except ImportError:
+    TORCH_AVAILABLE = False
+
+try:
     from hailo_platform import (
         HEF,
         ConfigureParams,
@@ -132,12 +144,24 @@ class CameraSimulator:
                         rgb_path = p / cat / "visible" / rgb_name
                         ir_path = p / cat / "thermal" / ir_name
 
-                        # Ground-truth box in original pixel coords (use thermal box, fallback to rgb)
+                        # Ground-truth boxes in 640x512 space (thermal box for fusion/ir, rgb box for rgb_own)
                         xc = float(row["ir_xc"])
                         yc = float(row["ir_yc"])
                         bw = float(row["ir_w"])
                         bh = float(row["ir_h"])
-                        gt_xyxy = [xc - bw / 2.0, yc - bh / 2.0, xc + bw / 2.0, yc + bh / 2.0]
+                        gt_ir_xyxy = [xc - bw / 2.0, yc - bh / 2.0, xc + bw / 2.0, yc + bh / 2.0]
+
+                        gt_rgb_xyxy = gt_ir_xyxy
+                        rgb_in_frame = int(float(row.get("rgb_in_frame", 1)))
+                        try:
+                            rxc = float(row["rgb_xc"])
+                            ryc = float(row["rgb_yc"])
+                            rbw = float(row["rgb_w"])
+                            rbh = float(row["rgb_h"])
+                            if rbw > 0 and rbh > 0:
+                                gt_rgb_xyxy = [rxc - rbw / 2.0, ryc - rbh / 2.0, rxc + rbw / 2.0, ryc + rbh / 2.0]
+                        except (KeyError, ValueError):
+                            pass
 
                         if rgb_path.is_file() and ir_path.is_file():
                             self.uavcb_samples.append(
@@ -146,7 +170,10 @@ class CameraSimulator:
                                     "category": cat,
                                     "rgb_path": str(rgb_path),
                                     "ir_path": str(ir_path),
-                                    "gt_xyxy": gt_xyxy,
+                                    "gt_xyxy": gt_ir_xyxy,
+                                    "gt_ir_xyxy": gt_ir_xyxy,
+                                    "gt_rgb_xyxy": gt_rgb_xyxy,
+                                    "rgb_in_frame": rgb_in_frame,
                                 }
                             )
                 if self.uavcb_samples:
@@ -248,13 +275,102 @@ class TrackerDetections:
         )
 
 
+def infer_modality_from_path(model_path: Path, channels: int) -> str:
+    if channels == 4:
+        return "fusion"
+    low = str(model_path).lower()
+    if "fusion" in low:
+        return "fusion"
+    if "rgb" in low:
+        return "rgb"
+    if "_ir" in low or "/ir_" in low or low.startswith("ir_"):
+        return "ir"
+    return "rgb"
+
+
+def prepare_input_hwc(rgb_bgr: np.ndarray, ir_gray: np.ndarray | None, imgsz: int, modality: str) -> np.ndarray:
+    """Returns contiguous uint8 HWC input tensor for Hailo / ONNX / PyTorch."""
+    if ir_gray is None:
+        ir_gray = cv2.cvtColor(rgb_bgr, cv2.COLOR_BGR2GRAY)
+    if modality == "fusion":
+        rgb = cv2.cvtColor(rgb_bgr, cv2.COLOR_BGR2RGB)
+        rgb_resized = cv2.resize(rgb, (imgsz, imgsz))
+        ir_resized = cv2.resize(ir_gray, (imgsz, imgsz))[..., None]
+        return np.ascontiguousarray(np.concatenate([rgb_resized, ir_resized], axis=-1), dtype=np.uint8)
+    if modality == "ir":
+        ir_resized = cv2.resize(ir_gray, (imgsz, imgsz))
+        return np.ascontiguousarray(np.repeat(ir_resized[..., None], 3, axis=-1), dtype=np.uint8)
+    # modality == "rgb"
+    rgb = cv2.cvtColor(rgb_bgr, cv2.COLOR_BGR2RGB)
+    return np.ascontiguousarray(cv2.resize(rgb, (imgsz, imgsz)), dtype=np.uint8)
+
+
+def decode_yolo_1x5xN(
+    pred: np.ndarray,
+    orig_w: int,
+    orig_h: int,
+    imgsz: int,
+    conf: float,
+    iou_thr: float = 0.45,
+):
+    """Decodes single-class YOLO output of shape (1, 5, N) or (5, N) -> (xyxy, scores) in orig_w x orig_h."""
+    arr = np.asarray(pred, dtype=np.float32)
+    if arr.ndim == 3:
+        arr = arr[0]
+    if arr.shape[0] == 5 and arr.shape[1] != 5:
+        arr = arr.T  # (N, 5): cx, cy, w, h, score
+
+    scores = arr[:, 4]
+    keep = scores >= conf
+    if not np.any(keep):
+        return np.empty((0, 4), dtype=np.float32), np.empty((0,), dtype=np.float32)
+
+    sel = arr[keep]
+    sx = orig_w / float(imgsz)
+    sy = orig_h / float(imgsz)
+
+    cx = sel[:, 0] * sx
+    cy = sel[:, 1] * sy
+    bw = sel[:, 2] * sx
+    bh = sel[:, 3] * sy
+    x1 = np.clip(cx - bw / 2.0, 0, orig_w)
+    y1 = np.clip(cy - bh / 2.0, 0, orig_h)
+    x2 = np.clip(cx + bw / 2.0, 0, orig_w)
+    y2 = np.clip(cy + bh / 2.0, 0, orig_h)
+
+    boxes_xywh = [[float(x1[i]), float(y1[i]), float(x2[i] - x1[i]), float(y2[i] - y1[i])] for i in range(len(sel))]
+    sel_scores = [float(sel[i, 4]) for i in range(len(sel))]
+
+    indices = cv2.dnn.NMSBoxes(boxes_xywh, sel_scores, conf, iou_thr)
+    if len(indices) == 0:
+        return np.empty((0, 4), dtype=np.float32), np.empty((0,), dtype=np.float32)
+
+    idx_flat = np.array(indices).flatten()
+    xyxy = np.array(
+        [[x1[i], y1[i], x2[i], y2[i]] for i in idx_flat],
+        dtype=np.float32,
+    )
+    out_scores = np.array([sel_scores[i] for i in idx_flat], dtype=np.float32)
+    return xyxy, out_scores
+
+
 class Hailo4ChFusionRunner:
-    def __init__(self, hef_path: Path, imgsz: int = 640, conf: float = 0.20, iou_thr: float = 0.45):
+    """Native Hailo-8 HEF runner supporting 4-Ch Fusion, 3-Ch IR, and 3-Ch RGB models."""
+
+    def __init__(
+        self,
+        hef_path: Path,
+        imgsz: int = 640,
+        conf: float = 0.20,
+        iou_thr: float = 0.45,
+        modality: str = "fusion",
+    ):
         if not HAILO_AVAILABLE:
             raise RuntimeError("hailo_platform is not installed in this Python environment.")
         self.imgsz = imgsz
         self.conf = conf
         self.iou_thr = iou_thr
+        self.modality = modality
 
         tracker_args = SimpleNamespace(
             track_high_thresh=max(conf, 0.25),
@@ -380,11 +496,8 @@ class Hailo4ChFusionRunner:
         orig_h, orig_w = ir_gray.shape[:2]
 
         t_pre0 = time.perf_counter()
-        rgb = cv2.cvtColor(rgb_bgr, cv2.COLOR_BGR2RGB)
-        rgb_resized = cv2.resize(rgb, (self.imgsz, self.imgsz))
-        ir_resized = cv2.resize(ir_gray, (self.imgsz, self.imgsz))[..., None]
-        tensor_4ch = np.ascontiguousarray(np.concatenate([rgb_resized, ir_resized], axis=-1), dtype=np.uint8)
-        batch_input = np.expand_dims(tensor_4ch, axis=0)
+        tensor_hwc = prepare_input_hwc(rgb_bgr, ir_gray, self.imgsz, self.modality)
+        batch_input = np.expand_dims(tensor_hwc, axis=0)
         pre_ms = (time.perf_counter() - t_pre0) * 1000.0
 
         t_inf0 = time.perf_counter()
@@ -417,6 +530,145 @@ class Hailo4ChFusionRunner:
             self.target.release()
         except Exception:
             pass
+
+
+HailoNativeRunner = Hailo4ChFusionRunner
+
+
+class OnnxCpuRunner:
+    """ONNX Runtime CPU runner supporting 4-Ch Fusion, 3-Ch IR, and 3-Ch RGB YOLO models."""
+
+    def __init__(
+        self,
+        onnx_path: Path,
+        imgsz: int = 640,
+        conf: float = 0.20,
+        iou_thr: float = 0.45,
+        modality: str = "fusion",
+    ):
+        if not ORT_AVAILABLE:
+            raise RuntimeError("onnxruntime is not installed. Install with: pip install onnxruntime")
+        self.imgsz = imgsz
+        self.conf = conf
+        self.iou_thr = iou_thr
+        self.modality = modality
+
+        tracker_args = SimpleNamespace(
+            track_high_thresh=max(conf, 0.25),
+            track_low_thresh=0.1,
+            new_track_thresh=max(conf, 0.25),
+            track_buffer=30,
+            match_thresh=0.8,
+            fuse_score=True,
+            frame_rate=15,
+        )
+        self.tracker = BYTETracker(tracker_args)
+
+        sess_opts = ort.SessionOptions()
+        sess_opts.intra_op_num_threads = max(1, os.cpu_count() or 4)
+        self.session = ort.InferenceSession(str(onnx_path), sess_options=sess_opts, providers=["CPUExecutionProvider"])
+        self.in_name = self.session.get_inputs()[0].name
+        self.out_name = self.session.get_outputs()[0].name
+
+    def infer_and_track(self, rgb_bgr: np.ndarray, ir_gray: np.ndarray | None, persist: bool = True):
+        if ir_gray is None:
+            ir_gray = cv2.cvtColor(rgb_bgr, cv2.COLOR_BGR2GRAY)
+        orig_h, orig_w = ir_gray.shape[:2]
+
+        t_pre0 = time.perf_counter()
+        hwc = prepare_input_hwc(rgb_bgr, ir_gray, self.imgsz, self.modality)
+        chw = np.ascontiguousarray(hwc.transpose(2, 0, 1), dtype=np.float32) * (1.0 / 255.0)
+        batch_input = np.expand_dims(chw, axis=0)
+        pre_ms = (time.perf_counter() - t_pre0) * 1000.0
+
+        t_inf0 = time.perf_counter()
+        raw_out = self.session.run([self.out_name], {self.in_name: batch_input})[0]
+        infer_ms = (time.perf_counter() - t_inf0) * 1000.0
+
+        t_post0 = time.perf_counter()
+        boxes_xyxy, scores = decode_yolo_1x5xN(raw_out, orig_w, orig_h, self.imgsz, self.conf, self.iou_thr)
+        clss = np.zeros(len(boxes_xyxy), dtype=np.float32)
+        track_ids = np.full(len(boxes_xyxy), -1, dtype=int)
+        if persist:
+            dets_obj = TrackerDetections(xyxy=boxes_xyxy, conf=scores, cls=clss)
+            tracks = self.tracker.update(dets_obj, rgb_bgr)
+            if len(tracks) > 0:
+                boxes_xyxy = tracks[:, :4].astype(np.float32)
+                track_ids = tracks[:, 4].astype(int)
+                scores = tracks[:, 5].astype(np.float32)
+        post_ms = (time.perf_counter() - t_post0) * 1000.0
+        return boxes_xyxy, scores, track_ids, {"preprocess": pre_ms, "inference": infer_ms, "postprocess": post_ms}
+
+    def close(self):
+        self.session = None
+
+
+class PyTorchCpuRunner:
+    """PyTorch CPU runner supporting 4-Ch Fusion, 3-Ch IR, and 3-Ch RGB YOLO .pt models."""
+
+    def __init__(
+        self,
+        pt_path: Path,
+        imgsz: int = 640,
+        conf: float = 0.20,
+        iou_thr: float = 0.45,
+        modality: str = "fusion",
+    ):
+        if not TORCH_AVAILABLE:
+            raise RuntimeError("torch is not installed in this Python environment.")
+        self.imgsz = imgsz
+        self.conf = conf
+        self.iou_thr = iou_thr
+        self.modality = modality
+
+        tracker_args = SimpleNamespace(
+            track_high_thresh=max(conf, 0.25),
+            track_low_thresh=0.1,
+            new_track_thresh=max(conf, 0.25),
+            track_buffer=30,
+            match_thresh=0.8,
+            fuse_score=True,
+            frame_rate=15,
+        )
+        self.tracker = BYTETracker(tracker_args)
+
+        ckpt = torch.load(str(pt_path), map_location="cpu", weights_only=False)
+        self.model = ckpt["model"].float().eval()
+
+    def infer_and_track(self, rgb_bgr: np.ndarray, ir_gray: np.ndarray | None, persist: bool = True):
+        if ir_gray is None:
+            ir_gray = cv2.cvtColor(rgb_bgr, cv2.COLOR_BGR2GRAY)
+        orig_h, orig_w = ir_gray.shape[:2]
+
+        t_pre0 = time.perf_counter()
+        hwc = prepare_input_hwc(rgb_bgr, ir_gray, self.imgsz, self.modality)
+        chw = np.ascontiguousarray(hwc.transpose(2, 0, 1), dtype=np.float32) * (1.0 / 255.0)
+        tensor = torch.from_numpy(chw).unsqueeze(0)
+        pre_ms = (time.perf_counter() - t_pre0) * 1000.0
+
+        t_inf0 = time.perf_counter()
+        with torch.no_grad():
+            out = self.model(tensor)
+        pred = out[0] if isinstance(out, (tuple, list)) else out
+        raw_out = pred.cpu().numpy()
+        infer_ms = (time.perf_counter() - t_inf0) * 1000.0
+
+        t_post0 = time.perf_counter()
+        boxes_xyxy, scores = decode_yolo_1x5xN(raw_out, orig_w, orig_h, self.imgsz, self.conf, self.iou_thr)
+        clss = np.zeros(len(boxes_xyxy), dtype=np.float32)
+        track_ids = np.full(len(boxes_xyxy), -1, dtype=int)
+        if persist:
+            dets_obj = TrackerDetections(xyxy=boxes_xyxy, conf=scores, cls=clss)
+            tracks = self.tracker.update(dets_obj, rgb_bgr)
+            if len(tracks) > 0:
+                boxes_xyxy = tracks[:, :4].astype(np.float32)
+                track_ids = tracks[:, 4].astype(int)
+                scores = tracks[:, 5].astype(np.float32)
+        post_ms = (time.perf_counter() - t_post0) * 1000.0
+        return boxes_xyxy, scores, track_ids, {"preprocess": pre_ms, "inference": infer_ms, "postprocess": post_ms}
+
+    def close(self):
+        self.model = None
 
 
 # ---------------------------------------------------------------------------
@@ -559,12 +811,14 @@ def main():
     default_pairs_csv = repo_root / "metadata" / "pairs.csv"
     default_assign_csv = repo_root / "splits" / "official" / "assignment.csv"
 
-    parser = argparse.ArgumentParser(description="Raspberry Pi 5 Hailo-8 RGB-IR Fusion & Single-Modality Evaluator")
-    parser.add_argument("--model-dir", type=str, default=None, help="Path to *_hailo_model folder or .pt/.onnx model")
+    parser = argparse.ArgumentParser(description="Raspberry Pi 5 Hailo-8 / ONNX / PyTorch RGB-IR Fusion & Single-Modality Evaluator")
+    parser.add_argument("--model-dir", type=str, default=None, help="Path to *_hailo_model folder or .hef/.pt/.onnx model")
+    parser.add_argument("--modality", type=str, default="auto", choices=["auto", "fusion", "ir", "rgb"], help="Input modality (auto-detected from model path/channels)")
     parser.add_argument("--source", type=str, default=str(default_uavcb_root), help="UAV-CB root, sequence folder, or .mp4")
     parser.add_argument("--pairs-csv", type=str, default=str(default_pairs_csv), help="Path to metadata/pairs.csv")
     parser.add_argument("--assignment-csv", type=str, default=str(default_assign_csv), help="Path to assignment.csv")
     parser.add_argument("--split", type=str, default="test", choices=["train", "val", "test"], help="UAV-CB split")
+    parser.add_argument("--max-frames", type=int, default=0, help="Optional max frames to process (0 = all)")
     parser.add_argument("--data-yaml", type=str, default=None, help="Optional dataset.yaml for 3-channel YOLO validation")
     parser.add_argument("--tracker", type=str, default="bytetrack.yaml", help="bytetrack.yaml or botsort.yaml")
     parser.add_argument("--imgsz", type=int, default=640, help="Inference input size (640, 512, 416)")
@@ -589,25 +843,43 @@ def main():
     model_path = Path(model_dir)
     channels = 3
     if model_path.is_dir():
-        hef_file = next(model_path.glob("*.hef"))
-        model_size_mb = round(hef_file.stat().st_size / (1024 * 1024), 2)
+        model_file = next(model_path.glob("*.hef"))
+        model_size_mb = round(model_file.stat().st_size / (1024 * 1024), 2)
         meta_file = model_path / "metadata.yaml"
         if meta_file.is_file():
             meta = yaml.safe_load(meta_file.read_text()) or {}
             channels = int(meta.get("channels", 3))
     else:
-        hef_file = model_path
+        model_file = model_path
         model_size_mb = round(model_path.stat().st_size / (1024 * 1024), 2)
+        if "fusion" in model_path.name.lower():
+            channels = 4
 
-    use_4ch_hailo = channels == 4 and hef_file.suffix.lower() == ".hef"
-    print(f"[INFO] Loading Model: {model_dir} ({model_size_mb} MB | channels={channels})")
+    modality = infer_modality_from_path(model_path, channels) if args.modality == "auto" else args.modality
+    if modality == "fusion":
+        channels = 4
+    else:
+        channels = 3
 
-    if use_4ch_hailo:
-        fusion_runner = Hailo4ChFusionRunner(hef_file, imgsz=args.imgsz, conf=args.conf)
+    suffix = model_file.suffix.lower()
+    if suffix == ".hef":
+        backend = "hailo8_hef"
+        runner = HailoNativeRunner(model_file, imgsz=args.imgsz, conf=args.conf, modality=modality)
+        model = None
+    elif suffix == ".onnx":
+        backend = "onnx_cpu"
+        runner = OnnxCpuRunner(model_file, imgsz=args.imgsz, conf=args.conf, modality=modality)
+        model = None
+    elif suffix == ".pt":
+        backend = "pytorch_cpu"
+        runner = PyTorchCpuRunner(model_file, imgsz=args.imgsz, conf=args.conf, modality=modality)
         model = None
     else:
-        fusion_runner = None
+        backend = "ultralytics_generic"
+        runner = None
         model = YOLO(model_dir, task="detect")
+
+    print(f"[INFO] Loading Model: {model_dir} ({model_size_mb} MB | backend={backend} | modality={modality} | channels={channels})")
 
     if args.stream:
         srv = ThreadingHTTPServer(("0.0.0.0", 5000), MJPEGHandler)
@@ -621,14 +893,16 @@ def main():
         split=args.split,
         dummy_frames=300,
     )
-    print(f"[INFO] Camera Simulator Mode: {cam.mode} ({len(cam)} frames)")
+    total_target = min(len(cam), args.max_frames) if args.max_frames > 0 else len(cam)
+    print(f"[INFO] Camera Simulator Mode: {cam.mode} ({total_target}/{len(cam)} frames)")
 
-    # Warmup
+    # Warmup (15 frames on Hailo-8, 3 frames on CPU to keep startup snappy)
+    warmup_iters = 15 if backend == "hailo8_hef" else 3
     warmup_rgb = np.zeros((512, 640, 3), dtype=np.uint8)
     warmup_ir = np.zeros((512, 640), dtype=np.uint8)
-    for _ in range(15):
-        if use_4ch_hailo:
-            fusion_runner.infer_and_track(warmup_rgb, warmup_ir, persist=False)
+    for _ in range(warmup_iters):
+        if runner is not None:
+            runner.infer_and_track(warmup_rgb, warmup_ir, persist=False)
         else:
             model.track(warmup_rgb, imgsz=args.imgsz, conf=args.conf, persist=False, tracker=args.tracker, verbose=False)
 
@@ -641,22 +915,31 @@ def main():
     e2e_latencies_ms = []
     pre_ms_list, infer_ms_list, post_ms_list = [], [], []
     frame_idx = 0
-    window_name = "Pi 5 Hailo-8 RGB-IR Fusion Evaluation"
+    window_name = f"Pi 5 {backend} ({modality}) Evaluation"
 
     t_run_start = time.perf_counter()
     try:
       while True:
+        if args.max_frames > 0 and frame_idx >= args.max_frames:
+            break
         ret, rgb_bgr, ir_gray, sample_meta = cam.read()
         if not ret:
             break
         frame_idx += 1
 
-        if sample_meta and "gt_xyxy" in sample_meta:
-            all_gts.append({"frame_idx": frame_idx, "box": np.array(sample_meta["gt_xyxy"], dtype=np.float32)})
+        gt_box = None
+        if sample_meta:
+            if modality == "rgb":
+                if sample_meta.get("rgb_in_frame", 1):
+                    gt_box = sample_meta.get("gt_rgb_xyxy", sample_meta.get("gt_xyxy"))
+            else:
+                gt_box = sample_meta.get("gt_ir_xyxy", sample_meta.get("gt_xyxy"))
+            if gt_box is not None:
+                all_gts.append({"frame_idx": frame_idx, "box": np.array(gt_box, dtype=np.float32)})
 
         t0 = time.perf_counter()
-        if use_4ch_hailo:
-            xyxy, confs, ids, speed = fusion_runner.infer_and_track(rgb_bgr, ir_gray, persist=not cam.mode.startswith("uavcb_"))
+        if runner is not None:
+            xyxy, confs, ids, speed = runner.infer_and_track(rgb_bgr, ir_gray, persist=not cam.mode.startswith("uavcb_"))
             e2e_ms = (time.perf_counter() - t0) * 1000.0
             pre_ms_list.append(speed["preprocess"])
             infer_ms_list.append(speed["inference"])
@@ -690,9 +973,15 @@ def main():
             mot_lines.append(f"{frame_idx},{tid},{x1:.2f},{y1:.2f},{w:.2f},{h:.2f},{conf:.4f},-1,-1,-1\n")
             all_preds.append({"frame_idx": frame_idx, "box": np.array([x1, y1, x2, y2], dtype=np.float32), "score": float(conf)})
 
+        if frame_idx % 100 == 0 or frame_idx == total_target:
+            print(f"  [{backend} | {modality}] {frame_idx}/{total_target} frames | last={e2e_ms:.1f} ms")
+
         if args.stream or display_active:
-            annotated = rgb_bgr.copy() if use_4ch_hailo else r.plot()
-            if use_4ch_hailo:
+            if modality == "ir" and ir_gray is not None:
+                annotated = cv2.applyColorMap(ir_gray, cv2.COLORMAP_INFERNO)
+            else:
+                annotated = rgb_bgr.copy() if runner is not None else r.plot()
+            if runner is not None:
                 disp_h, disp_w = annotated.shape[:2]
                 ir_h, ir_w = ir_gray.shape[:2] if ir_gray is not None else (512, 640)
                 sx, sy = disp_w / float(ir_w), disp_h / float(ir_h)
@@ -708,14 +997,14 @@ def main():
                         (0, 255, 0),
                         2,
                     )
-                if sample_meta and "gt_xyxy" in sample_meta:
-                    gx1, gy1, gx2, gy2 = sample_meta["gt_xyxy"]
+                if gt_box is not None:
+                    gx1, gy1, gx2, gy2 = gt_box
                     cv2.rectangle(annotated, (int(gx1 * sx), int(gy1 * sy)), (int(gx2 * sx), int(gy2 * sy)), (255, 0, 0), 2)
 
             fps_now = 1000.0 / max(e2e_ms, 1e-3)
             cv2.putText(
                 annotated,
-                f"Fusion-4Ch | {fps_now:.1f} FPS ({e2e_ms:.1f} ms) | {frame_idx}/{len(cam)}",
+                f"{backend} ({modality}) | {fps_now:.1f} FPS ({e2e_ms:.1f} ms) | {frame_idx}/{total_target}",
                 (10, 28),
                 cv2.FONT_HERSHEY_SIMPLEX,
                 0.60,
@@ -737,8 +1026,8 @@ def main():
     finally:
       total_elapsed_s = time.perf_counter() - t_run_start
       cam.release()
-      if fusion_runner is not None:
-          fusion_runner.close()
+      if runner is not None:
+          runner.close()
     if display_active:
         cv2.destroyAllWindows()
     sys_metrics = profiler.stop()
@@ -749,6 +1038,8 @@ def main():
     e2e_fps = frame_idx / max(total_elapsed_s, 1e-6)
     summary = {
         "model_dir": model_dir,
+        "backend": backend,
+        "modality": modality,
         "model_size_mb": model_size_mb,
         "input_channels": channels,
         "source_mode": cam.mode,
