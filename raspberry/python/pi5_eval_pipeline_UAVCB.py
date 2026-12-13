@@ -686,17 +686,30 @@ def box_iou(box_a: np.ndarray, box_b: np.ndarray) -> float:
     return inter / union if union > 0 else 0.0
 
 
-def compute_uavcb_detection_metrics(predictions: list, ground_truths: list) -> dict:
-    """Computes single-class Precision, Recall, F1, AP@50, and AP@50:95 across test frames."""
+def compute_uavcb_detection_metrics(
+    predictions: list,
+    ground_truths: list,
+    op_conf: float = 0.25,
+) -> tuple[dict, dict]:
+    """Computes single-class Precision, Recall, F1, AP@50, AP@50:95, and full PR/F1 curve arrays."""
     if not ground_truths:
-        return {}
+        return {}, {}
     iou_thresholds = np.linspace(0.50, 0.95, 10)
     aps = []
-    p50 = r50 = f1_50 = 0.0
-    tp50_total = fp50_total = fn50_total = 0
 
     preds_sorted = sorted(predictions, key=lambda x: x["score"], reverse=True)
     num_gt = len(ground_truths)
+
+    # Index ground truths by frame_idx for O(1) lookup (fast even at conf=0.001)
+    gts_by_frame: dict[int, list[tuple[int, np.ndarray]]] = {}
+    for g_idx, gt in enumerate(ground_truths):
+        gts_by_frame.setdefault(gt["frame_idx"], []).append((g_idx, gt["box"]))
+
+    pr_recalls = np.array([], dtype=np.float32)
+    pr_precisions = np.array([], dtype=np.float32)
+    pr_scores = np.array([], dtype=np.float32)
+    pr_f1s = np.array([], dtype=np.float32)
+    tp50_flags = np.array([], dtype=np.float32)
 
     for t_idx, iou_thr in enumerate(iou_thresholds):
         matched_gt = set()
@@ -706,10 +719,10 @@ def compute_uavcb_detection_metrics(predictions: list, ground_truths: list) -> d
         for i, pred in enumerate(preds_sorted):
             best_iou = 0.0
             best_gt_idx = -1
-            for g_idx, gt in enumerate(ground_truths):
-                if gt["frame_idx"] != pred["frame_idx"] or g_idx in matched_gt:
+            for g_idx, g_box in gts_by_frame.get(pred["frame_idx"], ()):
+                if g_idx in matched_gt:
                     continue
-                iou = box_iou(pred["box"], gt["box"])
+                iou = box_iou(pred["box"], g_box)
                 if iou > best_iou:
                     best_iou = iou
                     best_gt_idx = g_idx
@@ -733,24 +746,192 @@ def compute_uavcb_detection_metrics(predictions: list, ground_truths: list) -> d
         aps.append(ap)
 
         if t_idx == 0:
-            tp50_total = int(cum_tp[-1]) if len(cum_tp) else 0
-            fp50_total = int(cum_fp[-1]) if len(cum_fp) else 0
-            fn50_total = num_gt - tp50_total
-            p50 = tp50_total / max(tp50_total + fp50_total, 1)
-            r50 = tp50_total / max(num_gt, 1)
-            f1_50 = 2 * p50 * r50 / max(p50 + r50, 1e-9)
+            tp50_flags = tp
+            pr_recalls = recalls
+            pr_precisions = precisions
+            pr_scores = np.array([p["score"] for p in preds_sorted], dtype=np.float32)
+            pr_f1s = (2.0 * pr_precisions * pr_recalls) / np.maximum(pr_precisions + pr_recalls, 1e-9)
 
-    return {
+    # Operating-point metrics (at op_conf)
+    if len(pr_scores) > 0:
+        op_mask = pr_scores >= op_conf
+        tp50_total = int(np.sum(tp50_flags[op_mask]))
+        fp50_total = int(np.sum(op_mask) - tp50_total)
+        fn50_total = num_gt - tp50_total
+        p50 = tp50_total / max(tp50_total + fp50_total, 1)
+        r50 = tp50_total / max(num_gt, 1)
+        f1_50 = 2 * p50 * r50 / max(p50 + r50, 1e-9)
+
+        best_idx = int(np.argmax(pr_f1s))
+        best_f1 = float(pr_f1s[best_idx])
+        best_f1_conf = float(pr_scores[best_idx])
+        best_f1_p = float(pr_precisions[best_idx])
+        best_f1_r = float(pr_recalls[best_idx])
+    else:
+        tp50_total = fp50_total = 0
+        fn50_total = num_gt
+        p50 = r50 = f1_50 = 0.0
+        best_f1 = best_f1_conf = best_f1_p = best_f1_r = 0.0
+
+    # Downsample curve slightly if huge so JSON stays compact (~400 pts max)
+    step = max(1, len(pr_recalls) // 400)
+    idx_sub = np.arange(0, len(pr_recalls), step)
+    if len(pr_recalls) > 0 and idx_sub[-1] != len(pr_recalls) - 1:
+        idx_sub = np.append(idx_sub, len(pr_recalls) - 1)
+
+    metrics = {
         "test_gt_boxes": num_gt,
+        "op_conf_threshold": round(float(op_conf), 3),
         "test_TP_at_50": tp50_total,
         "test_FP_at_50": fp50_total,
         "test_FN_at_50": fn50_total,
         "drone_precision": round(float(p50), 4),
         "drone_recall": round(float(r50), 4),
         "drone_f1_score": round(float(f1_50), 4),
+        "drone_best_f1": round(best_f1, 4),
+        "drone_best_f1_conf": round(best_f1_conf, 3),
         "drone_mAP50": round(float(aps[0]), 4),
         "drone_mAP50_95": round(float(np.mean(aps)), 4),
     }
+    curve_data = {
+        "recalls": [round(float(x), 5) for x in pr_recalls[idx_sub]] if len(pr_recalls) else [],
+        "precisions": [round(float(x), 5) for x in pr_precisions[idx_sub]] if len(pr_precisions) else [],
+        "scores": [round(float(x), 5) for x in pr_scores[idx_sub]] if len(pr_scores) else [],
+        "f1s": [round(float(x), 5) for x in pr_f1s[idx_sub]] if len(pr_f1s) else [],
+        "mAP50": metrics["drone_mAP50"],
+        "mAP50_95": metrics["drone_mAP50_95"],
+        "best_f1": metrics["drone_best_f1"],
+        "best_f1_conf": metrics["drone_best_f1_conf"],
+        "best_f1_p": round(best_f1_p, 4),
+        "best_f1_r": round(best_f1_r, 4),
+        "op_conf": metrics["op_conf_threshold"],
+        "op_p": metrics["drone_precision"],
+        "op_r": metrics["drone_recall"],
+        "op_f1": metrics["drone_f1_score"],
+    }
+    return metrics, curve_data
+
+
+def save_pr_f1_plot(curve_data: dict, summary: dict, out_path: Path):
+    """Generates a single presentation-ready PR Curve + Iso-F1 + mAP50/mAP50:95/F1 plot."""
+    if not curve_data or not curve_data.get("recalls"):
+        return
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except ImportError:
+        print("[WARN] matplotlib not installed; skipping PR curve plot.")
+        return
+
+    rec = np.array(curve_data["recalls"], dtype=np.float32)
+    prec = np.array(curve_data["precisions"], dtype=np.float32)
+    # Prepend (0, prec[0]) for clean curve start
+    rec_plot = np.concatenate(([0.0], rec))
+    prec_plot = np.concatenate(([prec[0]], prec))
+
+    fig, ax = plt.subplots(figsize=(8.2, 6.2), dpi=180)
+    fig.patch.set_facecolor("white")
+    ax.set_facecolor("#fbfcfe")
+
+    # Iso-F1 dashed contour lines
+    r_grid = np.linspace(0.01, 1.0, 200)
+    for f_val in (0.2, 0.4, 0.6, 0.8, 0.9):
+        p_iso = (f_val * r_grid) / np.maximum(2.0 * r_grid - f_val, 1e-6)
+        valid = (p_iso >= 0.0) & (p_iso <= 1.0) & (2.0 * r_grid > f_val)
+        if np.any(valid):
+            ax.plot(r_grid[valid], p_iso[valid], linestyle="--", color="#cbd5e1", linewidth=0.9, zorder=1)
+            ax.text(
+                0.985,
+                p_iso[valid][-1] + 0.012,
+                f"F1={f_val:.1f}",
+                fontsize=7.5,
+                color="#94a3b8",
+                ha="right",
+                va="bottom",
+            )
+
+    # Main PR curve + shaded AP50 area
+    ax.fill_between(rec_plot, prec_plot, alpha=0.14, color="#16a34a", zorder=2)
+    ax.plot(
+        rec_plot,
+        prec_plot,
+        color="#15803d",
+        linewidth=2.6,
+        zorder=3,
+        label=f"PR Curve (mAP@50 = {curve_data['mAP50']:.3f} | mAP@50:95 = {curve_data['mAP50_95']:.3f})",
+    )
+
+    # Peak F1 star marker
+    ax.scatter(
+        [curve_data["best_f1_r"]],
+        [curve_data["best_f1_p"]],
+        marker="*",
+        s=190,
+        color="#dc2626",
+        edgecolors="white",
+        linewidths=0.8,
+        zorder=5,
+        label=f"Peak F1 = {curve_data['best_f1']:.3f} (conf={curve_data['best_f1_conf']:.2f})",
+    )
+
+    # Operating-point marker (e.g. conf=0.25)
+    ax.scatter(
+        [curve_data["op_r"]],
+        [curve_data["op_p"]],
+        marker="o",
+        s=75,
+        color="#2563eb",
+        edgecolors="white",
+        linewidths=1.0,
+        zorder=4,
+        label=f"Op @ conf={curve_data['op_conf']:.2f}: F1={curve_data['op_f1']:.3f} (P={curve_data['op_p']:.2f}, R={curve_data['op_r']:.2f})",
+    )
+
+    # Clean summary metrics callout box
+    backend = summary.get("backend", "")
+    modality = summary.get("modality", "")
+    fps = summary.get("e2e_fps", 0.0)
+    inf_ms = summary.get("stage_infer_ms", 0.0)
+    info_text = (
+        f"mAP@50      : {curve_data['mAP50']:.4f}\n"
+        f"mAP@50:95   : {curve_data['mAP50_95']:.4f}\n"
+        f"Peak F1     : {curve_data['best_f1']:.4f} (@ {curve_data['best_f1_conf']:.2f})\n"
+        f"F1 @ {curve_data['op_conf']:.2f}   : {curve_data['op_f1']:.4f}\n"
+        f"Precision   : {curve_data['op_p']:.4f}\n"
+        f"Recall      : {curve_data['op_r']:.4f}\n"
+        f"Pi 5 Speed  : {fps:.1f} FPS ({inf_ms:.1f} ms infer)"
+    )
+    ax.text(
+        0.03,
+        0.04,
+        info_text,
+        transform=ax.transAxes,
+        fontsize=9.0,
+        family="monospace",
+        verticalalignment="bottom",
+        horizontalalignment="left",
+        bbox=dict(boxstyle="round,pad=0.55", facecolor="white", edgecolor="#94a3b8", alpha=0.94),
+        zorder=6,
+    )
+
+    ax.set_xlim(0.0, 1.02)
+    ax.set_ylim(0.0, 1.03)
+    ax.set_xlabel("Recall", fontsize=11.5, fontweight="bold")
+    ax.set_ylabel("Precision", fontsize=11.5, fontweight="bold")
+    ax.set_title(
+        f"UAV-CB Test Split — Precision–Recall & F1 ({modality.upper()} | {backend})",
+        fontsize=12.5,
+        fontweight="bold",
+        pad=12,
+    )
+    ax.grid(True, linestyle=":", alpha=0.55, color="#cbd5e1")
+    ax.legend(loc="lower left", bbox_to_anchor=(0.02, 0.34), fontsize=8.5, framealpha=0.92)
+
+    plt.tight_layout()
+    fig.savefig(out_path, dpi=180)
+    plt.close(fig)
+    print(f"[INFO] Saved PR/F1 plot to: {out_path}")
 
 
 # ---------------------------------------------------------------------------
@@ -1059,8 +1240,13 @@ def main():
     # --- STEP B: TEST-SET DETECTION ACCURACY ---
     if not args.skip_val:
         if all_gts:
-            det_metrics = compute_uavcb_detection_metrics(all_preds, all_gts)
+            op_conf = max(args.conf, 0.25)
+            det_metrics, curve_data = compute_uavcb_detection_metrics(all_preds, all_gts, op_conf=op_conf)
             summary.update(det_metrics)
+            if curve_data:
+                curve_path = out_dir / "pr_curve_data.json"
+                curve_path.write_text(json.dumps(curve_data, indent=2))
+                save_pr_f1_plot(curve_data, summary, out_dir / "pr_f1_curve.png")
         elif args.data_yaml and model is not None:
             try:
                 model.predictor.model.backend.stack.close()
