@@ -1,0 +1,10 @@
+description: YOLO26n 3-Channel RGB UAV-CB
+author: Jaime
+task: detect
+batch: 1
+imgsz:
+- 640
+- 640
+channels: 3
+names:
+  0: UAV
