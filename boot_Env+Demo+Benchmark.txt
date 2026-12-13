@@ -1,0 +1,15 @@
+#load the env
+
+source ~/envs/drone_pi_env/bin/activate
+
+#this is for running the stream
+
+python3 raspberry/python/pi5_demo_server.py   --model-dir models/fusion_uavcb_hailo_model   --source /home/group6/Documents/group_6_RGBIR_2026/uav-cb   --pairs-csv metadata/pairs.csv   --assignment-csv splits/official/assignment.csv   --split test   --rgbt-seq /home/group6/Documents/group_6_RGBIR_2026/images/DJI_0155_2   --conf 0.25   --port 5000
+
+
+
+
+#this is the code used to run the evaluations
+python3 raspberry/python/run_pi5_benchmark_suite.py --only hef --conf 0.25
+
+python3 raspberry/python/run_pi5_benchmark_suite.py --only all --conf 0.25
