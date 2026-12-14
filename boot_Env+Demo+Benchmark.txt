@@ -12,4 +12,4 @@ python3 raspberry/python/pi5_demo_server.py   --model-dir models/fusion_uavcb_ha
 #this is the code used to run the evaluations
 python3 raspberry/python/run_pi5_benchmark_suite.py --only hef --conf 0.25
 
-python3 raspberry/python/run_pi5_benchmark_suite.py --only all --conf 0.25
+python3 raspberry/python/run_pi5_benchmark_suite.py --only all --conf 0.35
